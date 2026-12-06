@@ -717,14 +717,27 @@ if ! cp "$REPO_DIR"/*.py "$SCRATCHDIR/"; then
     exit 2
 fi
 
-# Requirements.txt is optional, but if present in repo, copying it must succeed
-if [ -f "$REPO_DIR/requirements.txt" ]; then
-    if ! cp "$REPO_DIR/requirements.txt" "$SCRATCHDIR/"; then
-        FAILURE_REASON="Failed to copy existing requirements.txt from '$REPO_DIR' to '$SCRATCHDIR'"
-        echo "[!] ERROR: $FAILURE_REASON" >&2
-        exit 2
+# Stage internal packages required on local NVMe scratch (e.g. aldebaran_core for V93 switches)
+for pkg_dir in aldebaran_core m_harness; do
+    if [ -d "$REPO_DIR/$pkg_dir" ]; then
+        if ! cp -rf "$REPO_DIR/$pkg_dir" "$SCRATCHDIR/"; then
+            FAILURE_REASON="Failed to copy package '$pkg_dir' from '$REPO_DIR' to '$SCRATCHDIR'"
+            echo "[!] ERROR: $FAILURE_REASON" >&2
+            exit 2
+        fi
     fi
-fi
+done
+
+# Requirements and constraints files are optional, but if present in repo, copying must succeed
+for req_file in requirements.txt constraints-linux-py311.txt; do
+    if [ -f "$REPO_DIR/$req_file" ]; then
+        if ! cp "$REPO_DIR/$req_file" "$SCRATCHDIR/"; then
+            FAILURE_REASON="Failed to copy existing $req_file from '$REPO_DIR' to '$SCRATCHDIR'"
+            echo "[!] ERROR: $FAILURE_REASON" >&2
+            exit 2
+        fi
+    fi
+done
 
 if ! mkdir -p "$SCRATCHDIR/tess_results"; then
     FAILURE_REASON="Failed to create '$SCRATCHDIR/tess_results' directory"
@@ -789,13 +802,17 @@ if ! pip install --upgrade pip --no-cache-dir --quiet; then
 fi
 
 if [ -f requirements.txt ]; then
-    if ! pip install --no-cache-dir --quiet -r requirements.txt certifi; then
+    PIP_CONSTRAINT_ARGS=()
+    if [ -f constraints-linux-py311.txt ]; then
+        PIP_CONSTRAINT_ARGS=(-c constraints-linux-py311.txt)
+    fi
+    if ! pip install --no-cache-dir --quiet "${PIP_CONSTRAINT_ARGS[@]}" -r requirements.txt certifi; then
         FAILURE_REASON="pip install -r requirements.txt failed"
         echo "[!] ERROR: $FAILURE_REASON" >&2
         exit 3
     fi
 else
-    if ! pip install --no-cache-dir --quiet numpy scipy astropy pandas lightkurve astroquery matplotlib requests urllib3 certifi; then
+    if ! pip install --no-cache-dir --quiet numpy scipy astropy pandas lightkurve astroquery matplotlib requests urllib3 certifi wotan transitleastsquares; then
         FAILURE_REASON="pip install default packages failed"
         echo "[!] ERROR: $FAILURE_REASON" >&2
         exit 3
@@ -819,10 +836,25 @@ fi
 # ------------------------------------------------------------------------------
 # Tier-1 screening
 # ------------------------------------------------------------------------------
+if [ "${ALDEBARAN_V93_PROFILE:-0}" = "1" ]; then
+    echo "ALDEBARAN_V93_PROFILE=1 (activating locked 18-switch Cell A profile + THR=8.5 + RC2_RECORD_ALL_GATES)"
+    run_py -c "import aldebaran as a; sw = a.rc2_switches(); assert sw == a.V93_CELL_A_SWITCHES and a.V93_MULTISECTOR_SDE_THRESHOLD == 8.5 and a.RC2_RECORD_ALL_GATES, f'Bad Cell A profile: {len(sw)} switches'"
+    PREFLIGHT_V93_RC=$?
+    if [ "$PREFLIGHT_V93_RC" -ne 0 ]; then
+        echo "[!] ERROR: Cell A profile verification failed (exit $PREFLIGHT_V93_RC)" >&2
+        PIPELINE_EXIT_CODE="$PREFLIGHT_V93_RC"
+        STAGE_REACHED="V93_PROFILE_FAILED"
+        FAILURE_REASON="Cell A profile verification failed"
+    fi
+fi
+if [ "$PIPELINE_EXIT_CODE" -eq 0 ]; then
 echo "[2/4] Launching Aldebaran Tier-1 Pipeline..."
 STAGE_REACHED="TIER1_RUNNING"
 run_py aldebaran.py
 TIER1_RC=$?
+else
+TIER1_RC="$PIPELINE_EXIT_CODE"
+fi
 
 if [ "$TIER1_RC" -ne 0 ]; then
     echo "[!] ERROR: Tier-1 screening failed with exit code $TIER1_RC" >&2

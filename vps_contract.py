@@ -8,6 +8,10 @@ between Pleiades (producer) and Antares Stage 3A (consumer).
 Resolves finding SCI-16: eliminates legacy unsupported secondary-penalty subtraction
 in Antares while enforcing strict mathematical reconstruction of all score penalties.
 
+STATUS (CARBON_DECISIONS.md Item 67 / CD-V93-04, 2026-11-28):
+DEPRECATED / UNCALIBRATED LEGACY. Retained solely for historical Tier 2/3
+reproduction; excluded from official v0.9.3 scientific workflows and claims.
+
 SCI-17 / SCI-23 / SCI-32 / SCI-33: VPS is an uncalibrated heuristic penalty score
 (0.1 to 99.9 points), not a calibrated false-positive probability. In Pleiades,
 clean_criterion ("vps_score < 5.0") is preserved in the vps_v1 ledger for contract

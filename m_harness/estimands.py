@@ -15,6 +15,8 @@ Conventions (M preregistration draft):
 """
 import math
 
+import numpy as np
+
 from . import matching, stats
 
 SDE_PRODUCTION = 6.0
@@ -22,8 +24,9 @@ SDE_GREY_UPPER = 7.5
 SDE_SINGLE_SECTOR = 6.5
 CROWDSAP_DOMAIN_MIN = 0.70
 CROWDSAP_STRATUM = 0.90
-DOMAIN = dict(crowdsap_min=0.70, ruwe_max=1.4, r_star_max=1.75, teff_max=9500.0, depth_ppm_min=180.0,
-              depth_ppm_max=30000.0, rp_earth_max=15.0)                       # items 31.2, 31.7, 31.9
+DOMAIN_V92 = dict(crowdsap_min=0.70, ruwe_max=1.4, r_star_max=1.75, teff_max=9500.0, depth_ppm_min=180.0,
+                  depth_ppm_max=30000.0, rp_earth_max=15.0)                   # items 31.2, 31.7, 31.9 (saved v9.2 draws)
+DOMAIN = dict(DOMAIN_V92, depth_ppm_max=35000.0)                                # v9.3 (AUD-11): DEPTH_UPPER 35,000 ppm
 M3_POINT_LIMIT = 0.10               # item 31.3: label rule, strictly above
 M3_UPPER_LIMIT = 0.15
 GREY_GAIN_MIN = 0.05                # item 31.8: dC_grey >= 5.0 percentage points
@@ -36,6 +39,19 @@ HOST_DOMAIN_STOPS = ("REJECT_CROWDSAP", "REJECT_EVOLVED_STAR", "REJECT_RUWE")
 HOST_DATA_STOPS = ("REJECT_BASELINE", "REJECT_TOI_MASK_TOO_LARGE", "REJECT_NO_STELLAR_PARAMS")
 REVIEW_SUBROWS = ("REVIEW_SECONDARY_NOT_EVALUATED", "REVIEW_ARCHIVAL_SECONDARY_NOT_EVALUATED",
                   "REVIEW_CENTROID_NOT_EVALUATED")
+# Sub-rows of switch-gated caps (A(b)). They are counted like the others, but a key is emitted only when its count is
+# not zero, so a run with the switch off writes exactly the tables of v9.2 (switch-off equivalence).
+REVIEW_SUBROWS_OPTIONAL = ("REVIEW_SINGLE_SECTOR_GREY_ZONE",)
+
+
+def review_subrow_counts(rows):
+    """Per-sub-row REVIEW counts of a cell: the always-present sub-rows, plus an optional one when it is non-zero."""
+    counts = {s: sum(1 for r in rows if r.get("review_subrow") == s) for s in REVIEW_SUBROWS}
+    for s in REVIEW_SUBROWS_OPTIONAL:
+        n = sum(1 for r in rows if r.get("review_subrow") == s)
+        if n:
+            counts[s] = n
+    return counts
 
 
 def classify_status(status):
@@ -71,11 +87,13 @@ def crowd_stratum(crowdsap):
     return "CROWDSAP >= 0.90" if crowdsap >= CROWDSAP_STRATUM else "CROWDSAP [0.70, 0.90)"
 
 
-def domain_check(meta):
+def domain_check(meta, domain=None):
     """Declared-domain membership from metadata alone (item 31.9). meta: crowdsap, ruwe, r_star, teff, and for a
     known planet depth_ppm and rp_earth. A missing value is reported as unknown, never as inside.
+    domain: the bounds (default DOMAIN, v9.3; DOMAIN_V92 reproduces the saved v9.2 flags).
     Returns dict(in_domain True / False / None, reasons, unknown)."""
     reasons, unknown = [], []
+    dom = DOMAIN if domain is None else domain
 
     def val(key):
         v = meta.get(key)
@@ -84,23 +102,23 @@ def domain_check(meta):
             return None
         return float(v)
     c, ruwe, r, t = val("crowdsap"), val("ruwe"), val("r_star"), val("teff")
-    if c is not None and c < DOMAIN["crowdsap_min"]:
+    if c is not None and c < dom["crowdsap_min"]:
         reasons.append("CROWDSAP < 0.70")
-    if ruwe is not None and ruwe > DOMAIN["ruwe_max"]:
+    if ruwe is not None and ruwe > dom["ruwe_max"]:
         reasons.append("RUWE > 1.4")
-    if r is not None and r > DOMAIN["r_star_max"]:
+    if r is not None and r > dom["r_star_max"]:
         reasons.append("R* > 1.75 R_sun")
-    if t is not None and t > DOMAIN["teff_max"]:
+    if t is not None and t > dom["teff_max"]:
         reasons.append("Teff > 9500 K")
     if "depth_ppm" in meta:
         d = val("depth_ppm")
-        if d is not None and d < DOMAIN["depth_ppm_min"]:
+        if d is not None and d < dom["depth_ppm_min"]:
             reasons.append("depth < 180 ppm")
-        if d is not None and d > DOMAIN["depth_ppm_max"]:
-            reasons.append("depth > 30,000 ppm")
+        if d is not None and d > dom["depth_ppm_max"]:
+            reasons.append(f"depth > {dom['depth_ppm_max']:,.0f} ppm")
     if "rp_earth" in meta:
         rp = val("rp_earth")
-        if rp is not None and rp > DOMAIN["rp_earth_max"]:
+        if rp is not None and rp > dom["rp_earth_max"]:
             reasons.append("Rp > 15 R_E")
     in_domain = False if reasons else (None if unknown else True)
     return dict(in_domain=in_domain, reasons=reasons, unknown=unknown)
@@ -120,7 +138,7 @@ def _peak_evidence(record, rank):
 
 
 def _review_subrow(record):
-    return record["status"] if record["status"] in REVIEW_SUBROWS else None
+    return record["status"] if record["status"] in REVIEW_SUBROWS + REVIEW_SUBROWS_OPTIONAL else None
 
 
 def _centroid_not_evaluated(peak):
@@ -277,7 +295,7 @@ def completeness_cell(rows, level, host_key="host", n_boot=2000, seed=0):
                candidate_or_review=stats.rate(sum(1 for r in rows if r["matched_candidate_or_review"]), n, "two-sided"),
                search_recovered=stats.rate(sum(1 for r in rows if r["search_recovered"]), n, "two-sided"),
                centroid_not_evaluated=sum(1 for r in rows if r.get("centroid_not_evaluated")),
-               review_subrows={s: sum(1 for r in rows if r.get("review_subrow") == s) for s in REVIEW_SUBROWS})
+               review_subrows=review_subrow_counts(rows))
     for key, flags in (('c_sde_6', [s is not None and s >= SDE_PRODUCTION for s in sde]),
                        ('c_sde_7_5', [s is not None and s >= SDE_GREY_UPPER for s in sde]),
                        ('candidate_or_review', [bool(r['matched_candidate_or_review']) for r in rows]),
@@ -469,7 +487,7 @@ def m2_false_rejection(rows, snr_bins=None, min_cell=30, n_boot=2000, seed=0):
                                      domain_unknown=len(unknown)),
                lines=_status_lines(rows),
                by_crowding={k: fr(v) for k, v in sorted(_strata(inside, lambda r: crowd_stratum(r["crowdsap"])).items())},
-               review_subrows={s: sum(1 for r in rows if r.get("review_subrow") == s) for s in REVIEW_SUBROWS},
+               review_subrows=review_subrow_counts(rows),
                centroid_not_evaluated=sum(1 for r in rows if r.get("centroid_not_evaluated")))
     if snr_bins:
         out["by_snr"] = {}
@@ -540,7 +558,7 @@ def m3_false_positive(rows):
                lines=_status_lines(rows),
                by_crowding={k: stats.rate(sum(1 for r in v if r["is_candidate"]), len(v), "upper")
                             for k, v in sorted(_strata(rows, lambda r: crowd_stratum(r["crowdsap"])).items())},
-               review_subrows={s: sum(1 for r in rows if r.get("review_subrow") == s) for s in REVIEW_SUBROWS})
+               review_subrows=review_subrow_counts(rows))
     bad = [r for r in rows if r["status_class"] in ("FAILED", "UNAVAILABLE")]
     if bad:
         out["failed_or_unavailable"] = [dict(case_id=r["case_id"], status=r["status"]) for r in bad]
@@ -634,7 +652,7 @@ def m4_false_alarm(records, crowdsap_by_case, label):
                by_crowding={k: tables([r for r in v if r["status_class"] not in ("FAILED", "UNAVAILABLE")],
                                      sum(r["status_class"] in ("FAILED", "UNAVAILABLE") for r in v))
                             for k, v in sorted(_strata(rows, lambda r: crowd_stratum(r["crowdsap"])).items())},
-               review_subrows={s: sum(1 for r in rows if r.get("review_subrow") == s) for s in REVIEW_SUBROWS},
+               review_subrows=review_subrow_counts(rows),
                incomplete_lines={r["status"]: sum(1 for x in rows if x["status"] == r["status"])
                                  for r in rows if r["status_class"] == "INCOMPLETE"},
                candidates=[dict(case_id=r["case_id"], sde=r["candidate_sde"], kind=r["candidate_kind"]) for r in rows if r["is_candidate"]])
@@ -699,6 +717,147 @@ def m5_parameters(cases):
     return out
 
 
+M5_SNR_SPLIT = 15.0
+
+
+def m5_depth_width_reports(cases):
+    """Item 57.4 (Q54.4), reported beside m5_parameters and kept out of its tables (the saved tables stay byte-identical):
+    median measured depth / k^2 (the planet-to-star area ratio, the limb-darkening-free reference) and median BLS box
+    width / true T14. cases as for m5_parameters; truth needs k and t14 (and snr_target for the strata), the candidate
+    depth_ppm and duration_hours. A case without a positive value is left out of its own statistic. Besides the overall
+    medians: by T14 bin (< 0.09 d, [0.09, 0.18] d, > 0.18 d), by SNR_target (>= 15, < 15) and by both; each median carries
+    within_5pct_of_unity (the item 57.4 target, binding at SNR >= 15 and descriptive elsewhere)."""
+    def ratio(sel, f):
+        out = []
+        for c in sel:
+            try:
+                v = f(c["candidate"], c["truth"])
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                continue
+            if v is not None and math.isfinite(v):
+                out.append(v)
+        med = stats.median_fixed(out) if out else None
+        return dict(n=len(out), median=med, median_bias=med - 1.0 if out else None,
+                    within_5pct_of_unity=abs(med - 1.0) <= 0.05 if out else None)
+
+    def both(sel):
+        return dict(depth_over_k2=ratio(sel, lambda cand, t: float(cand["depth_ppm"]) * 1e-6 / float(t["k"]) ** 2 if float(t["k"]) > 0 else None),
+                    bls_width_over_t14=ratio(sel, lambda cand, t: float(cand["duration_hours"]) / 24.0 / float(t["t14"]) if float(t["t14"]) > 0 else None))
+
+    def t14_bin(c):
+        try:
+            t14 = float(c["truth"]["t14"])
+        except (KeyError, TypeError, ValueError):
+            return "T14_UNKNOWN"
+        return "T14<0.09d" if t14 < 0.09 else ("0.09<=T14<=0.18d" if t14 <= 0.18 else "T14>0.18d")
+
+    def snr_bin(c):
+        try:
+            return "SNR>=15" if float(c["truth"]["snr_target"]) >= M5_SNR_SPLIT else "SNR<15"
+        except (KeyError, TypeError, ValueError):
+            return "SNR_UNKNOWN"
+    out = both(cases)
+    out["by_t14"] = {k: both(sel) for k, sel in sorted(_strata(cases, t14_bin).items())}
+    out["by_snr"] = {k: both(sel) for k, sel in sorted(_strata(cases, snr_bin).items())}
+    out["by_t14_and_snr"] = {k: both(sel) for k, sel in sorted(_strata(cases, lambda c: f"{t14_bin(c)}|{snr_bin(c)}").items())}
+    return out
+
+
+# ------------------------------------------------------------------------------- item 58.3 null join-excess diagnostic
+JOIN_GAP_DAYS = 0.25
+CADENCE_DAYS = 120.0 / 86400.0
+
+
+def join_times(t_bls, t_null=None, src=None, gap_days=None):
+    """J = J_nat U J_null. J_nat: both edges of every gap > 0.25 d of the searched timestamps plus their first and last
+    cadence. J_null: both cadences of every pair adjacent in the null light curve but not adjacent in its source, where
+    src[i] is the source position of the value on valid position i of the null curve and t_null are those positions'
+    timestamps. A reversed neighbour pair (|difference| 1) is adjacent. N2 and flux inversion pass no src.
+    gap_days (item 62): the null's own run gap; a pair already separated by more than it is a gap of the data, not a
+    join made by the null (v93 N1-Archival passes nulls.ARCHIVAL_GAP_DAYS_V93 and so adds none)."""
+    t = np.sort(np.asarray(t_bls, float))
+    if not len(t):
+        return t
+    gap = np.where(np.diff(t) > JOIN_GAP_DAYS)[0]
+    parts = [t[[0, -1]], t[gap], t[gap + 1]]
+    if src is not None:
+        tn = np.asarray(t_null, float)
+        cut = np.where(np.abs(np.diff(np.asarray(src, np.int64))) != 1)[0]
+        if gap_days is not None:
+            cut = cut[np.diff(tn)[cut] <= gap_days]
+        parts += [tn[cut], tn[cut + 1]]
+    return np.unique(np.concatenate(parts))
+
+
+def join_transits(t_bls, period, t0, duration, joins):
+    """[(in-box slice, contains a join)] of every transit with >= 50 % of its in-box cadences present (t_bls sorted)."""
+    t = np.asarray(t_bls, float)
+    joins = np.asarray(joins, float)
+    half = 0.5 * duration
+    out = []
+    if not len(t):
+        return out
+    for k in range(math.ceil((t[0] - t0 - half) / period), math.floor((t[-1] - t0 + half) / period) + 1):
+        tk = t0 + k * period
+        lo, hi = np.searchsorted(t, tk - half, 'left'), np.searchsorted(t, tk + half, 'right')
+        if hi - lo < 0.5 * duration / CADENCE_DAYS:
+            continue
+        reach = half + CADENCE_DAYS
+        i = np.searchsorted(joins, tk - reach, 'left')
+        out.append((slice(int(lo), int(hi)), bool(i < len(joins) and joins[i] <= tk + reach)))
+    return out
+
+
+def join_peak(t_bls, flux, period, t0, duration, joins):
+    """One peak: aligned iff the transits containing a join carry >= 50 % of the summed positive single-event statistic
+    SES_k = depth_k / sigma_k, with depth_k = median(out-of-transit flux) - mean(in-box flux), sigma_k = sigma / sqrt(n_k)
+    and sigma = 1.4826 MAD of the out-of-transit flux. flux=None gives the unweighted counts only (aligned is None).
+    m_join >= 2 and m_join / m_obs >= 1/3 is the co-reported count metric."""
+    boxes = join_transits(t_bls, period, t0, duration, joins)
+    m_obs, m_join = len(boxes), sum(j for _, j in boxes)
+    out = dict(m_obs=m_obs, m_join=m_join, count_aligned=bool(m_join >= 2 and 3 * m_join >= m_obs), aligned=None)
+    if flux is None:
+        return out
+    flux = np.asarray(flux, float)
+    quiet = np.ones(len(flux), bool)
+    for box, _ in boxes:
+        quiet[box] = False
+    base = float(np.median(flux[quiet]))
+    sigma = 1.4826 * float(np.median(np.abs(flux[quiet] - base)))
+    if not (math.isfinite(sigma) and sigma > 0):
+        raise ValueError('JOIN_PEAK_NOISE_UNDEFINED')
+    ses = [(max((base - float(np.mean(flux[box]))) * math.sqrt(box.stop - box.start) / sigma, 0.0), j) for box, j in boxes]
+    total = sum(s for s, _ in ses)
+    out['aligned'] = bool(total > 0 and sum(s for s, j in ses if j) >= 0.5 * total)
+    return out
+
+
+def join_chance(t_bls, flux, period, duration, joins, key='aligned'):
+    """pi_i: the aligned fraction over t0 swept across [0, P) in steps of T14 / 10 on this star's own light curve."""
+    start = float(np.min(t_bls))
+    offsets = np.arange(0.0, period, duration / 10.0)
+    return float(np.mean([bool(join_peak(t_bls, flux, period, start + o, duration, joins)[key]) for o in offsets]))
+
+
+def join_excess_cutoff(expected, r_ref):
+    """Smallest c >= 3 with P(Poisson(2 * r_ref * expected) >= c) <= 0.01."""
+    from scipy.stats import poisson
+    c = 3
+    while poisson.sf(c - 1, 2.0 * r_ref * expected) > 0.01:
+        c += 1
+    return c
+
+
+def join_excess(a_x, e_x, a_n2, e_n2):
+    """One null in one stratum: a = observed join-aligned triggers, e = sum of pi_i. R_ref = max(1, a_N2 / E_N2)
+    with 0/0 -> 1; the null fails iff a_x >= c_x."""
+    if e_n2 == 0 and a_n2:
+        raise ValueError('JOIN_EXCESS_N2_ALIGNED_WITHOUT_EXPECTATION')
+    r_ref = max(1.0, a_n2 / e_n2) if e_n2 else 1.0
+    c_x = join_excess_cutoff(e_x, r_ref)
+    return dict(a=int(a_x), expected=float(e_x), r_ref=r_ref, cutoff=c_x, passed=bool(a_x < c_x))
+
+
 # ------------------------------------------------------------------------------------------- item 31.4 diagnostics
 def archival_secondary_diagnostics(ald, records, p_cat_by_case=None, sigma_p_cat_by_case=None):
     """Item 31.4 and 36.2 diagnostics over every archival circular-zone secondary evaluation of the given runs,
@@ -745,7 +904,14 @@ def archival_secondary_diagnostics(ald, records, p_cat_by_case=None, sigma_p_cat
 
 
 # Item 46: this assessment never redraws or relaxes the fixed seed, target or bounds.
-def m1_draw_assessment(row, r_star, max_draws=50, max_t0_tries=20):
+def m1_draw_assessment(row, r_star, max_draws=50, max_t0_tries=20, domain=None):
+    # domain: bounds of the design that made the draws. Precedence: the caller's domain; else the depth domain the
+    # draw row records (draw_m1_host writes it, so the frozen cohort_run call assesses a 35,000 ppm draw at 35,000 ppm);
+    # else DOMAIN_V92, because every saved draw file (S5, Runs 1 to 8) predates the field and used 180 to 30,000 ppm.
+    recorded = row.get('depth_domain_ppm')
+    dom = domain if domain is not None else (
+        dict(DOMAIN_V92, depth_ppm_min=float(recorded[0]), depth_ppm_max=float(recorded[1])) if recorded else DOMAIN_V92)
+    d_lo, d_hi = dom['depth_ppm_min'], dom['depth_ppm_max']
     if row['truth'] is not None:
         return dict(actual_drawn=True, verified_domain_exhaustion=False, accepted=True)
     allowed = {'NOISE_INVALID_START', 'NOISE_INVALID', 'OUTSIDE_VALID_RANGE',
@@ -754,7 +920,7 @@ def m1_draw_assessment(row, r_star, max_draws=50, max_t0_tries=20):
     k_range = {'DEPTH_OUTSIDE_K_BRACKET', 'OUTSIDE_VALID_RANGE'}
     attempts = row['attempts']; target = row['snr_target']
     tries = [t for a in attempts for t in a.get('tries', [])]
-    caps = {'depth_below_180_ppm': 0, 'depth_above_30000_ppm': 0, 'rp_above_15_earth': 0}
+    caps = {'depth_below_180_ppm': 0, f'depth_above_{d_hi:.0f}_ppm': 0, 'rp_above_15_earth': 0}
     converged = []; domain_evidence = False; geometry_rejected = 0; k_stops = 0; event_rejections = 0
     valid = (row.get('status') == 'DRAW_FAILED' and len(attempts) == max_draws
              and [a.get('draw') for a in attempts] == list(range(max_draws))
@@ -778,25 +944,38 @@ def m1_draw_assessment(row, r_star, max_draws=50, max_t0_tries=20):
         depth = t.get('depth', float('nan')) * 1e6
         rp = t.get('k', float('nan')) * r_star * RP_EARTH_PER_RSUN
         achieved = t.get('snr_achieved', float('nan'))
-        outside = math.isfinite(depth) and math.isfinite(rp) and (depth < 180 or depth > 30000 or rp > 15)
+        outside = math.isfinite(depth) and math.isfinite(rp) and (depth < d_lo or depth > d_hi or rp > dom['rp_earth_max'])
         solved = t.get('valid') is True and math.isfinite(achieved) and abs(achieved / target - 1) <= 0.05
         events = t.get('n_discovery_events')
-        inside = math.isfinite(depth) and math.isfinite(rp) and 180 <= depth <= 30000 and 0 <= rp <= 15
+        inside = math.isfinite(depth) and math.isfinite(rp) and d_lo <= depth <= d_hi and 0 <= rp <= dom['rp_earth_max']
         event_rejected = (inside and t.get('try_outcome') == 'T0_CONDITIONS'
                           and type(events) in (int, float) and math.isfinite(events)
                           and events == int(events) and 0 <= events < 3)
         event_rejections += int(event_rejected)
         valid = valid and solved and ((outside and t.get('try_outcome') in ('DEPTH_OUTSIDE_DOMAIN', 'RADIUS_OUTSIDE_DOMAIN')) or event_rejected)
         domain_evidence = domain_evidence or (outside and solved)
-        caps['depth_below_180_ppm'] += int(depth < 180)
-        caps['depth_above_30000_ppm'] += int(depth > 30000)
-        caps['rp_above_15_earth'] += int(rp > 15)
+        caps['depth_below_180_ppm'] += int(depth < d_lo)
+        caps[f'depth_above_{d_hi:.0f}_ppm'] += int(depth > d_hi)
+        caps['rp_above_15_earth'] += int(rp > dom['rp_earth_max'])
     caps['k_outside_model_range'] = k_stops
     accepted = bool(valid and domain_evidence)
     return dict(actual_drawn=False, verified_domain_exhaustion=accepted, accepted=accepted,
                 n_converged_out_of_domain=sum(1 for t in converged if t.get('try_outcome') in ('DEPTH_OUTSIDE_DOMAIN', 'RADIUS_OUTSIDE_DOMAIN')),
                 n_solver_failures=len(tries) - len(converged), n_tries=len(tries), binding_caps=caps,
                 n_geometry_rejected=geometry_rejected, n_k_range_stops=k_stops, n_discovery_event_rejections=event_rejections)
+
+def check_draw_domain(rows, design):
+    """Every draw row must have been made with the depth domain of the run's design (P3-3): a row that records a
+    domain must equal design.depth_domain_ppm, and a row without the field (a saved v9.2 draw) is accepted only for the
+    30,000 ppm design. m1_draw_assessment trusts the row, so a preflight calls this before a run. Raises ValueError."""
+    want = tuple(float(x) for x in design.depth_domain_ppm)
+    legacy = (DOMAIN_V92['depth_ppm_min'], DOMAIN_V92['depth_ppm_max'])
+    for r in rows:
+        got = r.get('depth_domain_ppm')
+        have = tuple(float(x) for x in got) if got else legacy
+        if have != want:
+            raise ValueError(f"DRAW_DOMAIN_MISMATCH: draw made with {have} ppm, design is {want} ppm")
+
 
 def m1_draw_failure_hosts(draws, hosts):
     table = []

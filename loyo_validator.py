@@ -23,23 +23,34 @@ from ephemeris_contract import fold_phase_centered, days_to_hours, hours_to_days
 # Set matplotlib backend to Agg
 plt.switch_backend('Agg')
 
-def robust_tukey_clean(time, flux, ferr, window_days=0.5):
-    """Clean outliers and detrend low-frequency stellar/instrumental variability."""
+def robust_tukey_clean(time, flux, ferr, window_days=0.5, p_nom=None, t0_nom=None, dur_hours=None):
+    """Clean outliers and detrend low-frequency stellar/instrumental variability.
+
+    Only upward (flare) outliers above 5 sigma are clipped everywhere; downward points are never clipped without an
+    ephemeris, so a transit deeper than 5 sigma survives (V93-P0-DELTA). With p_nom, t0_nom and dur_hours, extreme
+    downward points are clipped only outside the transit window |dt| <= 1.5 * duration (the holdout evaluation
+    window, which also covers its +-1 duration timing search), and that window is interpolated over before the
+    Savitzky-Golay trend is computed, so the trend does not absorb the transit depth."""
     good = np.isfinite(time) & np.isfinite(flux) & (flux > 0)
     t, f, e = time[good], flux[good], ferr[good] if ferr is not None else np.ones_like(flux[good]) * np.nanstd(flux[good])
-    
+
     # Normalize by median
     med = np.nanmedian(f)
     f = f / med
     e = e / med
-    
-    # Outlier rejection (5-sigma clipping)
+
+    have_ephemeris = p_nom is not None and t0_nom is not None and dur_hours is not None
+    window = np.zeros(t.size, dtype=bool)
+    if have_ephemeris:
+        window = np.abs(fold_phase_centered(t, t0_nom, p_nom, in_days=True)) <= hours_to_days(1.5 * dur_hours)
+
+    # Outlier rejection (5-sigma): flares everywhere, downward glitches only outside a known transit window
     res = f - 1.0
     mad = np.nanmedian(np.abs(res - np.nanmedian(res)))
     std_rob = 1.4826 * mad if mad > 0 else np.nanstd(res)
-    mask = np.abs(res) < 5.0 * std_rob
-    t, f, e = t[mask], f[mask], e[mask]
-    
+    mask = (res < 5.0 * std_rob) & (window | (res > -5.0 * std_rob) | (not have_ephemeris))
+    t, f, e, window = t[mask], f[mask], e[mask], window[mask]
+
     # Savitzky-Golay detrending
     dt = np.nanmedian(np.diff(t))
     pts_per_win = int(window_days / dt)
@@ -47,7 +58,10 @@ def robust_tukey_clean(time, flux, ferr, window_days=0.5):
         pts_per_win += 1
     if pts_per_win > 7 and len(t) > pts_per_win:
         try:
-            trend = savgol_filter(f, window_length=pts_per_win, polyorder=2)
+            f_trend_in = f.copy()
+            if window.any() and (~window).sum() >= 2:
+                f_trend_in[window] = np.interp(t[window], t[~window], f[~window])
+            trend = savgol_filter(f_trend_in, window_length=pts_per_win, polyorder=2)
             f_detrend = f / trend
         except Exception:
             f_detrend = f
@@ -177,7 +191,8 @@ def run_loyo_tic(tic_id=350190949, p_nom=0.926120, t0_nom=1325.61416, dur_nom_hr
         f = lc.flux.value
         ferr = lc.flux_err.value
         
-        t_clean, f_clean, e_clean = robust_tukey_clean(t, f, ferr, window_days=0.5)
+        t_clean, f_clean, e_clean = robust_tukey_clean(t, f, ferr, window_days=0.5, p_nom=p_nom, t0_nom=t0_nom,
+                                                       dur_hours=dur_nom_hr)
         sector_data[sec] = {
             'year': yr,
             'time': t_clean,
@@ -458,4 +473,18 @@ def run_loyo_tic(tic_id=350190949, p_nom=0.926120, t0_nom=1325.61416, dur_nom_hr
     return True
 
 if __name__ == '__main__':
+    import argparse
+    import os
+    import sys
+    parser = argparse.ArgumentParser(description="Deprecated legacy LOYO timing script (CD-V93-04).")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy execution (CD-V93-04)")
+    args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] loyo_validator.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness; hardcoded single-target sectors). Pass --allow-uncalibrated-legacy "
+            "(or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy loyo_validator.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
     run_loyo_tic()

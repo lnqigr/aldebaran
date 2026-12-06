@@ -1,4 +1,5 @@
 import os
+import candidate_membership as cm
 from depth_contract import photometric_depth, geometric_radius, validate_observables, check_output_schema, DEPTH_SCHEMA
 import io
 import ssl
@@ -51,28 +52,67 @@ CTOI_CANDIDATE_DISPOSITION_PREFIXES = (
 )
 TIER1_ONLY_DISPOSITION = "TIER-1 CANDIDATE"
 
+# Output schemas, shared by the positive path and the header-only rewrite of a zero-survivor run (CODEX-H3).
+RANKING_COLUMNS = (
+    "rank", "tic_id", "depth_schema_version", "depth_kind", "depth_source", "radius_source",
+    "impact_parameter_source", "characterization_assumptions", "output_producer", "priority_score",
+    "disposition", "vps_score", "fp_risk_percent", "sectors", "period_days", "t0_btjd", "epoch_bjd",
+    "duration_hours", "depth_ppm", "rp_earth", "mp_ck17_earth", "mp_w16_earth", "rho_p_gcm3", "g_p_ms2",
+    "rv_k_ck17_ms", "rv_k_w16_ms", "tsm", "esm", "teq_k", "insolation_earth", "a_au", "a_over_rstar",
+    "impact_param_b", "r_star_sun", "m_star_sun", "teff_k", "Tmag", "Vmag", "Gmag", "Jmag", "Hmag", "Kmag",
+    "nir_phot_estimated", "flux_contam_percent", "neb_capable_neighbors", "rv_followup_priority",
+    "jwst_followup_priority", "exofop_url",
+)
+EXOFOP_COLUMNS = ("TIC ID", "Camera", "CCD", "Epoch BJD", "Period", "Depth", "Duration", "Rp",
+                  "User Comments / Disposition")
+
+
+def write_ctoi_outputs(df_rank, df_exofop):
+    """Write the ranking and both ExoFOP tables; header-only frames replace a previous run's rows."""
+    if list(df_rank.columns) != list(RANKING_COLUMNS) or list(df_exofop.columns) != list(EXOFOP_COLUMNS):
+        raise ValueError("CTOI output columns differ from RANKING_COLUMNS / EXOFOP_COLUMNS")
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    comma_csv = EXOFOP_OUT_CSV.replace(".csv", "_comma.csv")
+    check_output_schema(RANKING_OUT_CSV, df_rank.columns)
+    check_output_schema(EXOFOP_OUT_CSV, df_exofop.columns, "|")
+    check_output_schema(comma_csv, df_exofop.columns)
+    df_rank.to_csv(RANKING_OUT_CSV, index=False)
+    df_exofop.to_csv(EXOFOP_OUT_CSV, index=False, sep="|")
+    df_exofop.to_csv(comma_csv, index=False)  # comma-separated copy for spreadsheet inspection
+
+
+def clear_stale_ctoi_outputs():
+    """Zero-survivor run: an existing output of this packager's schema becomes a header-only table.
+
+    A missing file stays missing and a file of another schema (shared historical path) is left untouched,
+    as before (S3.13); only a previous run's rows, which no longer reflect the input, are removed."""
+    cleared = []
+    for path, cols, sep in ((RANKING_OUT_CSV, RANKING_COLUMNS, ","), (EXOFOP_OUT_CSV, EXOFOP_COLUMNS, "|"),
+                            (EXOFOP_OUT_CSV.replace(".csv", "_comma.csv"), EXOFOP_COLUMNS, ",")):
+        if not (os.path.exists(path) and os.path.getsize(path)):
+            continue
+        try:
+            check_output_schema(path, cols, sep)
+        except ValueError:
+            continue
+        pd.DataFrame(columns=cols).to_csv(path, index=False, sep=sep)
+        cleared.append(path)
+    return cleared
+
 
 def ctoi_export_block_reason(row, tier2_present: bool = True):
     """Why a merged row is not a candidate for export, or None (S3.13).
 
     A failed Pleiades fit (fit_status FAILED, item 39) and an ERROR record are never exported, whatever the
-    disposition. Otherwise the disposition must be a candidate one; a Tier-1 row with no Tier-2 record while a
-    Tier-2 summary exists has none and is not exported.
+    disposition. Otherwise the disposition and explicit status columns must be candidate ones; a Tier-1 row
+    with no Tier-2 record while a Tier-2 summary exists has none and is not exported.
     """
-    def _text(key):
-        value = row.get(key)
-        return "" if value is None or (isinstance(value, float) and np.isnan(value)) else str(value).strip()
-
-    if _text("fit_status").upper() == "FAILED":
-        return "fit_status FAILED"
-    if _text("operational_status").upper() == "ERROR":
-        return "operational_status ERROR"
-    disposition = _text("disposition")
-    if not tier2_present and disposition == TIER1_ONLY_DISPOSITION:
-        return None
-    if disposition.upper().startswith(CTOI_CANDIDATE_DISPOSITION_PREFIXES):
-        return None
-    return f"non-candidate disposition ({disposition or 'no Tier-2 record'})"
+    return cm.ctoi_export_block_reason(
+        row,
+        tier2_present=tier2_present,
+        candidate_disposition_prefixes=CTOI_CANDIDATE_DISPOSITION_PREFIXES,
+        tier1_only_disposition=TIER1_ONLY_DISPOSITION,
+    )
 
 
 def run_ctoi_packager():
@@ -83,16 +123,21 @@ def run_ctoi_packager():
     if not os.path.exists(TIER1_CSV):
         raise FileNotFoundError(f"Tier-1 report '{TIER1_CSV}' not found. Run aldebaran.py / merge_shards.py first.")
         
-    df_t1 = pd.read_csv(TIER1_CSV)
-    df_t1["tic_id"] = df_t1["tic_id"].astype(str).str.strip()
-    df_t1 = df_t1.drop_duplicates(subset=["tic_id"], keep="last")
-    
+    df_t1_raw = pd.read_csv(TIER1_CSV)
     tier2_present = os.path.exists(TIER2_CSV)
+    df_t2_raw = pd.read_csv(TIER2_CSV) if tier2_present else None
+    df_t1, df_t1_blocked, df_t2, df_t2_dropped = cm.filter_same_run_tier1_and_tier2(
+        df_t1_raw,
+        df_t2_raw,
+        keep="last",
+        filter_t2_review_only_disposition=True,
+    )
+    if len(df_t1_blocked) > 0:
+        print(f"Excluded {len(df_t1_blocked)} REVIEW/non-candidate row(s) from Tier-1 report.")
     if tier2_present:
-        df_t2 = pd.read_csv(TIER2_CSV)
-        df_t2["tic_id"] = df_t2["tic_id"].astype(str).str.strip()
-        df_t2 = df_t2.drop_duplicates(subset=["tic_id"], keep="last")
-        df_merged = pd.merge(df_t1, df_t2, on="tic_id", how="left", suffixes=("_t1", ""))
+        if len(df_t2_dropped) > 0:
+            print(f"Excluded {len(df_t2_dropped)} stale/non-candidate Tier-2 row(s).")
+        df_merged = cm.merge_tier1_and_tier2(df_t1, df_t2, left_is_tier2=False, how="left", suffixes=("_t1", ""))
         print(f"Loaded {len(df_t1)} Tier-1 candidates and matched {len(df_t2)} Tier-2 Pleiades dossiers.")
     else:
         print(f"[!] Warning: Tier-2 summary '{TIER2_CSV}' not found. Packaging directly from Tier-1 report.")
@@ -148,6 +193,8 @@ def run_ctoi_packager():
 
     if len(df_clean) == 0:
         print("[!] No surviving candidates remain after FP filtering.")
+        for path in clear_stale_ctoi_outputs():
+            print(f"      -> Previous rows removed, header only: '{path}'")
         return
 
     # Step 3: Batch query TIC v8.2 photometry
@@ -307,14 +354,7 @@ def run_ctoi_packager():
     df_exofop = df_exofop.sort_values(by="sort_key").drop(columns=["sort_key"]).reset_index(drop=True)
     
     # Step 6: Save outputs
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    check_output_schema(RANKING_OUT_CSV, df_rank.columns)
-    check_output_schema(EXOFOP_OUT_CSV, df_exofop.columns, "|")
-    check_output_schema(EXOFOP_OUT_CSV.replace(".csv", "_comma.csv"), df_exofop.columns)
-    df_rank.to_csv(RANKING_OUT_CSV, index=False)
-    df_exofop.to_csv(EXOFOP_OUT_CSV, index=False, sep="|")
-    # Also save comma-separated copy for spreadsheet inspection
-    df_exofop.to_csv(EXOFOP_OUT_CSV.replace(".csv", "_comma.csv"), index=False)
+    write_ctoi_outputs(df_rank, df_exofop)
     
     print(f"[3/4] Saved ranked astrophysical catalog to: '{RANKING_OUT_CSV}'")
     print(f"[4/4] Saved ExoFOP CTOI upload table to:     '{EXOFOP_OUT_CSV}' (pipe-delimited) & '_comma.csv'\n")
@@ -329,4 +369,18 @@ def run_ctoi_packager():
 
 
 if __name__ == "__main__":
+    import argparse
+    import os
+    import sys
+    parser = argparse.ArgumentParser(description="Deprecated legacy CTOI packager (CD-V93-04).")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy execution (CD-V93-04)")
+    args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] ctoi_packager.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness; legacy fallback defaults). Pass --allow-uncalibrated-legacy "
+            "(or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy ctoi_packager.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
     run_ctoi_packager()

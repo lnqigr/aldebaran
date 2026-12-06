@@ -87,7 +87,6 @@ Pygments==2.21.0
 pyparsing==3.3.3
 pyrr==0.10.3
 python-dateutil==2.9.0.post0
-PyTransit==2.2.0
 pytz==2026.5
 pyvo==1.9.1
 PyYAML==6.0.3
@@ -105,13 +104,14 @@ tables==3.11.1
 threadpoolctl==3.7.0
 tornado==6.5.10
 tqdm==4.70.1
-triceratops==1.0.21
+transitleastsquares==2.3.0
 typing-inspection==0.4.4
 typing_extensions==4.16.0
 tzdata==2026.5
 uncertainties==3.2.3
 urllib3==2.8.0
 webencodings==0.6.1
+wotan==2.1.1
 wrapt==2.5.1
 xarray==2026.9.0
 xarray-einstats==0.9.1

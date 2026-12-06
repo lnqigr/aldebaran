@@ -421,7 +421,7 @@ class SubmissionLedger:
         min_dur: float,
         max_dur: float,
         n_dur: int,
-        window_pts: int,
+        window_pts: Optional[int],
         top_peak_indices: List[int],
         error: Optional[str] = None
     ) -> None:
@@ -444,7 +444,8 @@ class SubmissionLedger:
                 "min_duration": {"value": min_dur, "unit": "day", "availability": "CONFIGURED"},
                 "max_duration": {"value": max_dur, "unit": "day", "availability": "CONFIGURED"},
                 "n_durations": {"value": n_dur, "unit": "count", "availability": "CONFIGURED"},
-                "whitened_sde_window_pts": {"value": window_pts, "unit": "count", "availability": "CONFIGURED"},
+                "whitened_sde_window_pts": {"value": window_pts, "unit": "count",
+                                            "availability": "CONFIGURED" if window_pts is not None else "NOT_APPLICABLE"},
                 "top_peak_indices": {"value": list(top_peak_indices), "unit": "indices", "availability": "OBSERVED"},
                 "error": {"value": error, "unit": "message", "availability": "OBSERVED" if error else "NONE"}
             },

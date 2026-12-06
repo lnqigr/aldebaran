@@ -1764,7 +1764,7 @@ class TestPleiadesProducerCLIAndErrorRowSchema(unittest.TestCase):
         code = compile(ast.Module(body=main_if.body, type_ignores=[]), "<pleiades_main>", "exec")
         ns = dict(pleiades.__dict__)
         old_argv = sys.argv
-        sys.argv = ["pleiades.py", "--input-csv", inp_csv, "--output-dir", out_dir]
+        sys.argv = ["pleiades.py", "--allow-uncalibrated-legacy", "--input-csv", inp_csv, "--output-dir", out_dir]
         orig_deep_vet = pleiades.deep_vet_target
         try:
             pleiades.deep_vet_target = mock_deep_vet
@@ -1928,7 +1928,7 @@ class TestPleiadesProducerCLIAndErrorRowSchema(unittest.TestCase):
         # R4: Pleiades CLI with nonexistent input file exits 1
         nonexistent = os.path.join(self.tmp_dir, "does_not_exist.csv")
         proc = subprocess.run(
-            [sys.executable, "-B", "pleiades.py", "--input-csv", nonexistent, "--output-dir", self.tmp_dir],
+            [sys.executable, "-B", "pleiades.py", "--allow-uncalibrated-legacy", "--input-csv", nonexistent, "--output-dir", self.tmp_dir],
             capture_output=True,
             text=True,
             timeout=15,
@@ -1943,7 +1943,7 @@ class TestPleiadesProducerCLIAndErrorRowSchema(unittest.TestCase):
         pd.DataFrame(columns=["tic_id", "period_days", "t0_btjd", "duration_hours", "depth_ppm"]).to_csv(inp_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "pleiades.py", "--input-csv", inp_csv, "--output-dir", out_dir],
+            [sys.executable, "-B", "pleiades.py", "--allow-uncalibrated-legacy", "--input-csv", inp_csv, "--output-dir", out_dir],
             capture_output=True,
             text=True,
             timeout=20,
@@ -2044,7 +2044,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2082,7 +2082,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2123,7 +2123,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2154,7 +2154,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         pd.DataFrame(columns=["tic_id", "operational_status", "vps_score"]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2192,7 +2192,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2229,7 +2229,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2268,7 +2268,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2307,7 +2307,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,
@@ -2354,7 +2354,7 @@ class TestAntaresPackagerCLI(unittest.TestCase):
         }]).to_csv(t2_csv, index=False)
 
         proc = subprocess.run(
-            [sys.executable, "-B", "antares_packager.py", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
+            [sys.executable, "-B", "antares_packager.py", "--allow-uncalibrated-legacy", "--results-dir", out_dir, "--tier1-csv", t1_csv, "--tier2-csv", t2_csv],
             capture_output=True,
             text=True,
             timeout=30,

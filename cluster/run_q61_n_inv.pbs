@@ -1,0 +1,115 @@
+#!/bin/bash
+#PBS -N aldebaran_q61_ninv
+#PBS -l select=1:ncpus=16:mem=32gb:scratch_local=40gb
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o /storage/brno2/home/mikheev_daniil/tess_results/q61_ninv.log
+
+# ==============================================================================
+# ALDEBARAN v0.9.3-rc — Q61 Flux Inversion (N_inv, delta_I -> -delta_I) Package
+# ==============================================================================
+# Runs the Rule R4 / Q61 validation package on MetaCentrum for N_inv + N2,
+# verifying the effective Cell A configuration (including CONFIG_JSON when given),
+# Sector 108 & pilot-exclusion guards, and operative noise pre-gate.
+# ==============================================================================
+
+set -euo pipefail
+export PYTHONNOUSERSITE=1
+export OPENBLAS_NUM_THREADS=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMBA_NUM_THREADS=1
+export ALDEBARAN_OFFLINE=1
+export ALDEBARAN_V93_PROFILE=1
+export ALDEBARAN_PROTECTED_SECTORS="${ALDEBARAN_PROTECTED_SECTORS:-108}"
+
+REPO_DIR="${REPO_DIR:-/storage/brno2/home/mikheev_daniil/exoplanet_search}"
+COHORT_ROOT="${COHORT_ROOT:-/storage/brno2/home/mikheev_daniil/p2c2_supplement}"
+MANIFEST_PATH="${MANIFEST_PATH:-${COHORT_ROOT}/supplement_manifest.json}"
+OUT_DIR="${OUT_DIR:-/storage/brno2/home/mikheev_daniil/tess_results/q61_ninv_results}"
+PY_BIN="${PY_BIN:-/storage/brno2/home/mikheev_daniil/aldebaran-venv/bin/python}"
+CONFIG_JSON="${CONFIG_JSON:-}"
+DEFAULT_EXCLUSION_FILE="/storage/brno2/home/mikheev_daniil/tess_results/pilot_sector_exclusions.json"
+if [ -z "${EXCLUSION_FILE:-}" ] && [ -f "$DEFAULT_EXCLUSION_FILE" ]; then
+    EXCLUSION_FILE="$DEFAULT_EXCLUSION_FILE"
+else
+    EXCLUSION_FILE="${EXCLUSION_FILE:-}"
+fi
+ALLOW_EMPTY_EXCLUSION_SNAPSHOT="${ALLOW_EMPTY_EXCLUSION_SNAPSHOT:-0}"
+N2_REFERENCE="${N2_REFERENCE:-}"
+
+if [ ! -f "$MANIFEST_PATH" ]; then
+    echo "[ERROR] Manifest not found: $MANIFEST_PATH" >&2
+    exit 2
+fi
+
+RUN_ID="${PBS_JOBID:-local}_$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_OUT_DIR="${OUT_DIR}/run_${RUN_ID}"
+mkdir -p "$RUN_OUT_DIR"
+
+SCRATCH_WORK="${SCRATCHDIR:-/tmp}/q61_ninv_${RUN_ID}"
+mkdir -p "$SCRATCH_WORK"
+
+cleanup() {
+    rc=$?
+    rm -rf "$SCRATCH_WORK" 2>/dev/null || true
+    exit "$rc"
+}
+trap cleanup EXIT
+
+cp "$REPO_DIR"/*.py "$SCRATCH_WORK/"
+cp -r "$REPO_DIR/aldebaran_core" "$SCRATCH_WORK/"
+cp -r "$REPO_DIR/m_harness" "$SCRATCH_WORK/"
+cp -r "$REPO_DIR/tools" "$SCRATCH_WORK/"
+cd "$SCRATCH_WORK"
+
+echo "[Q61-NINV] Verifying effective Cell A config, cohort Gaia coverage, N_inv module, routing.run_case, and Sector 108 guard..."
+CONFIG_JSON="$CONFIG_JSON" MANIFEST_PATH="$MANIFEST_PATH" COHORT_KEY="${COHORT_KEY:-M4}" "$PY_BIN" -B -c "
+import json, os
+from pathlib import Path
+import aldebaran as ald
+from m_harness import cohort_run, nulls_n_inv, routing
+from tools import run_q61_n_inv_cohort as q61
+cfg_path = os.environ.get('CONFIG_JSON', '').strip()
+if cfg_path:
+    cohort_run.configure_detector(ald, json.loads(Path(cfg_path).read_text(encoding='utf-8')))
+hosts = q61._canonicalize_and_dedup_check_hosts(
+    q61.load_manifest_hosts(os.environ['MANIFEST_PATH'], cohort_key=os.environ.get('COHORT_KEY', 'M4'))
+)
+if not hosts:
+    raise SystemExit(f\"Q61 Preflight FAILED: Empty Q61 cohort manifest ({os.environ['MANIFEST_PATH']}, cohort_key={os.environ.get('COHORT_KEY', 'M4')}): 0 hosts selected\")
+req_tics = [str(h['tic_id']) for h in hosts]
+profile = q61._verify_effective_cell_a(ald, required_tics=req_tics)
+assert 108 in ald.PROTECTED_SECTORS, 'Sector 108 must be protected'
+assert callable(routing.run_case), 'routing.run_case missing'
+gaia_configured = bool(profile.get('v93_gaia_cache_path') or profile.get('v93_gaia_cache_sha256'))
+if gaia_configured and not profile['gaia_cache_bound']:
+    raise SystemExit(f\"Q61 Preflight FAILED: configured Gaia cache is invalid/unbound for cohort ({profile['gaia_cache_status']})\")
+if profile['gaia_cache_bound']:
+    print('Q61 Preflight OK (CERTIFICATION_READY):', nulls_n_inv.N_INV_VERSION, 'switches=', len(profile['rc2_switches']), 'cohort_hosts=', len(req_tics), 'gaia_bound=True', 'gaia_status=', profile['gaia_cache_status'])
+else:
+    print('Q61 Preflight PASSED_WITHOUT_GAIA_CACHE (UB95 certification will be withheld):', nulls_n_inv.N_INV_VERSION, 'switches=', len(profile['rc2_switches']), 'cohort_hosts=', len(req_tics), 'gaia_bound=False', 'gaia_status=', profile['gaia_cache_status'])
+"
+
+EXTRA_ARGS=()
+if [ -n "$CONFIG_JSON" ]; then
+    EXTRA_ARGS+=(--config "$CONFIG_JSON")
+fi
+if [ -n "$EXCLUSION_FILE" ]; then
+    EXTRA_ARGS+=(--exclusion-file "$EXCLUSION_FILE")
+elif [ "$ALLOW_EMPTY_EXCLUSION_SNAPSHOT" = "1" ]; then
+    EXTRA_ARGS+=(--allow-empty-exclusion-snapshot)
+fi
+if [ -n "$N2_REFERENCE" ]; then
+    EXTRA_ARGS+=(--n2-reference "$N2_REFERENCE")
+fi
+
+echo "[Q61-NINV] Launching N_inv cohort run (${RUN_ID}) against ${COHORT_ROOT} -> ${RUN_OUT_DIR}..."
+"$PY_BIN" -B tools/run_q61_n_inv_cohort.py \
+    --manifest "$MANIFEST_PATH" \
+    --root "$COHORT_ROOT" \
+    --cohort-key "${COHORT_KEY:-M4}" \
+    --out "$RUN_OUT_DIR" \
+    --scratch "$SCRATCH_WORK" \
+    --run-id "$RUN_ID" \
+    "${EXTRA_ARGS[@]}"

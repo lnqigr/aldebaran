@@ -83,10 +83,13 @@ class StatusTests(unittest.TestCase):
     def test_domain_boundaries(self):
         edge = dict(crowdsap=0.70, ruwe=1.4, r_star=1.75, teff=9500.0, depth_ppm=180.0, rp_earth=15.0)
         self.assertEqual(E.domain_check(edge), dict(in_domain=True, reasons=[], unknown=[]))
-        self.assertTrue(E.domain_check(dict(edge, depth_ppm=30000.0))["in_domain"])
+        self.assertTrue(E.domain_check(dict(edge, depth_ppm=35000.0))["in_domain"])          # v9.3 bound (AUD-11)
+        self.assertTrue(E.domain_check(dict(edge, depth_ppm=30000.0), domain=E.DOMAIN_V92)["in_domain"])
+        legacy = E.domain_check(dict(edge, depth_ppm=30001.0), domain=E.DOMAIN_V92)           # v9.2 bound of saved draws
+        self.assertEqual((legacy["in_domain"], legacy["reasons"]), (False, ["depth > 30,000 ppm"]))
         for key, value, why in (("crowdsap", 0.699, "CROWDSAP < 0.70"), ("ruwe", 1.41, "RUWE > 1.4"),
                                 ("r_star", 1.76, "R* > 1.75 R_sun"), ("teff", 9501.0, "Teff > 9500 K"),
-                                ("depth_ppm", 179.9, "depth < 180 ppm"), ("depth_ppm", 30001.0, "depth > 30,000 ppm"),
+                                ("depth_ppm", 179.9, "depth < 180 ppm"), ("depth_ppm", 35001.0, "depth > 35,000 ppm"),
                                 ("rp_earth", 15.1, "Rp > 15 R_E")):
             d = E.domain_check(dict(edge, **{key: value}))
             self.assertEqual((d["in_domain"], d["reasons"]), (False, [why]))

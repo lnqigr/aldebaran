@@ -1,0 +1,100 @@
+#!/bin/bash
+#PBS -N aldebaran_v93_pilot01
+#PBS -l select=1:ncpus=8:mem=24gb:scratch_local=30gb
+#PBS -l walltime=06:00:00
+#PBS -j oe
+#PBS -o /storage/brno2/home/mikheev_daniil/tess_results/v93_pilot01.log
+
+# ==============================================================================
+# ALDEBARAN v0.9.3-rc — V93-PILOT-01 Uncalibrated Live-Sky Pilot (Rule R7)
+# ==============================================================================
+# Runs on a single public non-108 sector (default: Sector 93, smoke=1000).
+# Sector 108 is strictly refused (ACTIVE HOLD S108-HOLD-01).
+# Records the pilot sector directly into the shared exclusion ledger (file-locked)
+# and publishes into a unique per-attempt directory so prior runs are never overwritten.
+# ==============================================================================
+
+set -uo pipefail
+export PYTHONNOUSERSITE=1
+export OPENBLAS_NUM_THREADS=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMBA_NUM_THREADS=1
+export ALDEBARAN_V93_PROFILE=1
+export ALDEBARAN_PROTECTED_SECTORS="108"
+
+PILOT_SECTOR="${PILOT_SECTOR:-93}"
+PILOT_MODE="${PILOT_MODE:-smoke}"
+PILOT_WORKERS="${PILOT_WORKERS:-8}"
+REPO_DIR="${REPO_DIR:-/storage/brno2/home/mikheev_daniil/exoplanet_search}"
+RUN_ID="v93_pilot01_s${PILOT_SECTOR}_${PILOT_MODE}_${PBS_JOBID:-local}_$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_STORAGE_BASE="${OUT_STORAGE:-/storage/brno2/home/mikheev_daniil/tess_results/v93_pilot01_s${PILOT_SECTOR}_${PILOT_MODE}}"
+OUT_STORAGE_RUN="${OUT_STORAGE_BASE}/run_${RUN_ID}"
+EXCLUSION_FILE="${EXCLUSION_FILE:-/storage/brno2/home/mikheev_daniil/tess_results/pilot_sector_exclusions.json}"
+PY_BIN="${PY_BIN:-/storage/brno2/home/mikheev_daniil/aldebaran-venv/bin/python}"
+
+if [ "$PILOT_SECTOR" = "108" ]; then
+    echo "[ERROR] Sector 108 is on ACTIVE HOLD (S108-HOLD-01). Refusing V93-PILOT-01." >&2
+    exit 2
+fi
+
+if [ -e "$OUT_STORAGE_BASE" ] && [ ! -d "$OUT_STORAGE_BASE" ]; then
+    echo "[ERROR] OUT_STORAGE ($OUT_STORAGE_BASE) exists and is not a directory." >&2
+    exit 3
+fi
+mkdir -p "$OUT_STORAGE_RUN" || { echo "[ERROR] Cannot create $OUT_STORAGE_RUN" >&2; exit 3; }
+
+PILOT_GIT_HEAD="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
+if [ -z "$PILOT_GIT_HEAD" ] || [ "$PILOT_GIT_HEAD" = "unknown" ]; then
+    echo "[ERROR] Cannot resolve pinned git HEAD from $REPO_DIR; refusing unpinned exclusion entry." >&2
+    exit 8
+fi
+export PILOT_GIT_HEAD
+
+SCRATCH_WORK="${SCRATCHDIR:-/tmp}/v93_pilot01_${RUN_ID}"
+SCRATCH_OUT="${SCRATCH_WORK}/pilot_out"
+mkdir -p "$SCRATCH_WORK" "$SCRATCH_OUT" || { echo "[ERROR] Cannot create scratch dirs" >&2; exit 4; }
+
+PUBLISH_OK=0
+cleanup() {
+    rc=$?
+    if [ "$PUBLISH_OK" -eq 1 ]; then
+        rm -rf "$SCRATCH_WORK" 2>/dev/null || true
+    else
+        echo "[WARN] Preserving scratch at $SCRATCH_WORK because publish did not complete cleanly (rc=$rc)." >&2
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+
+cp "$REPO_DIR"/*.py "$SCRATCH_WORK/" || exit 6
+cp -r "$REPO_DIR/aldebaran_core" "$SCRATCH_WORK/" || exit 6
+cp -r "$REPO_DIR/tools" "$SCRATCH_WORK/" || exit 6
+cd "$SCRATCH_WORK" || exit 6
+
+echo "[V93-PILOT-01] Verifying Cell A 18-switch profile and Sector 108 protection before launch..."
+"$PY_BIN" -B -c "
+import aldebaran as ald
+assert ald.rc2_switches() == ald.V93_CELL_A_SWITCHES, f'Expected 18 Cell A switches, got {len(ald.rc2_switches())}'
+assert ald.V93_MULTISECTOR_SDE_THRESHOLD == 8.5, f'Expected 8.5, got {ald.V93_MULTISECTOR_SDE_THRESHOLD}'
+assert ald.RC2_RECORD_ALL_GATES is True, 'Expected RC2_RECORD_ALL_GATES=True'
+assert 108 in ald.PROTECTED_SECTORS, 'Sector 108 must be in PROTECTED_SECTORS'
+print('Preflight OK:', len(ald.rc2_switches()), 'Cell A switches, protected=', sorted(ald.PROTECTED_SECTORS))
+" || exit 7
+
+echo "[V93-PILOT-01] Launching Sector ${PILOT_SECTOR} (${PILOT_MODE}, run_id=${RUN_ID}, workers=${PILOT_WORKERS}, git=${PILOT_GIT_HEAD})..."
+"$PY_BIN" -B tools/run_pilot_sector.py \
+    --sector "$PILOT_SECTOR" \
+    --mode "$PILOT_MODE" \
+    --workers "$PILOT_WORKERS" \
+    --run-id "$RUN_ID" \
+    --output-dir "$SCRATCH_OUT" \
+    --exclusion-file "$EXCLUSION_FILE"
+PILOT_RC=$?
+
+if ! cp -r "$SCRATCH_OUT"/. "$OUT_STORAGE_RUN"/; then
+    echo "[ERROR] Failed to copy pilot outputs from $SCRATCH_OUT to $OUT_STORAGE_RUN" >&2
+    exit 5
+fi
+PUBLISH_OK=1
+exit "$PILOT_RC"

@@ -40,7 +40,6 @@ from lightcurve_helpers import (  # C9: shared copies, see lightcurve_helpers.py
 )
 
 RESULTS_DIR = "tess_results"
-os.makedirs(RESULTS_DIR, exist_ok=True)
 
 # Author priority for deduplicating overlapping sectors in the Master Stack
 AUTHOR_PRIORITY = {"SPOC": 1, "TESS-SPOC": 2, "TGLC": 3, "QLP": 4}
@@ -483,6 +482,7 @@ def run_antares_detective(tic_id: str, p_init: float, t0_init: float, dur_hr: fl
         bbox=dict(boxstyle="round,pad=0.6", facecolor="#f4f6f9", edgecolor="gray")
     )
 
+    os.makedirs(RESULTS_DIR, exist_ok=True)
     plt.tight_layout()
     out_png = os.path.join(RESULTS_DIR, f"antares_TIC_{tic_id}.png")
     out_csv = os.path.join(RESULTS_DIR, f"antares_summary_{tic_id}.csv")
@@ -518,6 +518,15 @@ if __name__ == "__main__":
     parser.add_argument("--period", type=float, default=0.925309, help="Orbital period in days (default: 0.925309)")
     parser.add_argument("--t0", type=float, default=3988.66325, help="Reference mid-transit epoch in BTJD (default: 3988.66325)")
     parser.add_argument("--dur", type=float, default=1.16, help="Transit duration in hours (default: 1.16)")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy Tier-3 execution (CD-V93-04)")
     args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] antares.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness). Use Tier 1 + tools/generate_dossier.py, or pass --allow-uncalibrated-legacy "
+            "(or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy antares.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
 
     run_antares_detective(tic_id=args.tic.strip(), p_init=args.period, t0_init=args.t0, dur_hr=args.dur)

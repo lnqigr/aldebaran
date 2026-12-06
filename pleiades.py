@@ -1,4 +1,5 @@
 import os
+import candidate_membership as cm
 from depth_contract import fit_depth_fields, number
 import io
 import sys
@@ -226,9 +227,28 @@ def scan_full_orbit_secondary_eclipse(
 # d_sec/d_prim, SNR, phase); its flag decides nothing.
 SEC_EB_DECISION_RULE = "cp_full_orbit_item_31.1"
 CP_DISCOVERY_PATH_MARKER = "ODD_EVEN_V2_EXPERIMENTAL"  # aldebaran.py candidate rows from the v2 (Cp) path
+MAX_PLEIADES_SECTORS = max(1, int(os.environ.get("PLEIADES_MAX_SECTORS", "10")))
+PLEIADES_QUALITY_BITMASK = 175  # SPOC default bitmask synced with Tier 1 v0.9.3 (aldebaran_core.preprocess)
+
+
+def pleiades_signal_tag(tic_id: str, period_days=None, t0_btjd=None, multi_signal: bool = False) -> str:
+    """Return filesystem-safe stem for Pleiades per-signal record/dossier artifacts.
+
+    Single-signal TICs keep legacy 'TIC_<id>' names; multi-planet hosts include period (and T0 if needed)
+    so distinct signals on the same host never collide or overwrite each other's dossiers.
+    """
+    base = f"TIC_{tic_id}"
+    if not multi_signal:
+        return base
+    p_val = safe_float(period_days, float("nan"))
+    t0_val = safe_float(t0_btjd, float("nan"))
+    p_part = f"P{p_val:.4f}" if np.isfinite(p_val) else "Pna"
+    if np.isfinite(t0_val):
+        return f"{base}_{p_part}_T{t0_val:.3f}"
+    return f"{base}_{p_part}"
 SEC_DIAGNOSTIC_FIELDS = (
     "sec_eb_decision_rule", "sec_cp_is_eb", "sec_cp_snr_sigma", "sec_cp_depth_ppm", "sec_cp_phase",
-    "sec_cp_z_crit", "sec_raw_depth_ppm", "sec_raw_depth_ratio", "sec_raw_rule_is_eb",
+    "sec_cp_z_crit", "sec_raw_snr_sigma", "sec_raw_phase", "sec_raw_depth_ppm", "sec_raw_depth_ratio", "sec_raw_rule_is_eb",
     "sec_discovery_is_eb", "sec_discovery_decision_source", "sec_stage_disagreement",
 )
 
@@ -550,9 +570,24 @@ def _compute_known_transit_mask(
     return mask
 
 
-def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
+def _clip_flux_preserving_transits(t: np.ndarray, f: np.ndarray, t0: float, period: float, dur_days: float):
+    """Pre-clip >4-sigma stellar flares everywhere and extreme (<-8 sigma) downward glitches only outside the
+    candidate transit window |phase| <= 0.65 * duration (the tr_mask window), so a deep transit is never removed
+    (V93-P0-DELTA). Non-finite flux is dropped as before."""
+    med_raw = float(np.nanmedian(f))
+    mad_raw = float(1.4826 * np.nanmedian(np.abs(f - med_raw)) + 1e-12)
+    in_transit = np.abs(fold_phase_centered(t, t0, period, in_days=True)) <= (0.65 * dur_days)
+    keep = (f < (med_raw + 4.0 * mad_raw)) & (in_transit | (f > (med_raw - 8.0 * mad_raw)))
+    return t[keep], f[keep]
+
+
+def deep_vet_target(cand_row: dict, vet_dir: str = None, signal_tag: str = None) -> dict | None:
     if vet_dir is None:
         vet_dir = VET_DIR
+    reason = cm.non_candidate_reason(cand_row)
+    if reason is not None:
+        tic_raw = cand_row.get("tic_id", "UNKNOWN")
+        raise ValueError(f"Refusing to deep-vet non-candidate/REVIEW row for TIC {tic_raw}: {reason}")
     tic_id = str(int(cand_row["tic_id"]))
     p_init = safe_float(cand_row.get("period_days"), 5.0)
     t0_init = safe_float(cand_row.get("t0_btjd"), 3500.0)
@@ -573,7 +608,7 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         print(f"[!] No SPOC lightcurves found for TIC {tic_id}")
         return None
         
-    use_search = search_res[-4:]
+    use_search = search_res[-MAX_PLEIADES_SECTORS:]
     sectors_used = [int(str(s).split()[-1]) for s in use_search.mission]
     print(f"[1/4] Downloading & stitching Sectors {sectors_used} with Tukey Biweight detrender...")
     
@@ -581,6 +616,7 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         kp for kp in _parse_known_transit_masks(cand_row)
         if kp.get("period") is not None and not _is_commensurate_period(p_init, float(kp["period"]))
     ]
+    detrend_win_days = max(0.75, 3.0 * dur_init)
     t_all, f_all = [], []
     for s_item in use_search:
         lc = s_item.download()
@@ -588,14 +624,14 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         t_sec = to_numpy(lc.time)
         f_sec = to_numpy(lc.flux)
         qual = np.asarray(lc.quality, dtype=int) if (hasattr(lc, "quality") and lc.quality is not None) else np.zeros_like(t_sec, dtype=int)
-        valid = np.isfinite(t_sec) & np.isfinite(f_sec) & (f_sec > 0) & (qual == 0)
+        valid = np.isfinite(t_sec) & np.isfinite(f_sec) & (f_sec > 0) & ((qual & PLEIADES_QUALITY_BITMASK) == 0)
         t_sec, f_sec = t_sec[valid], f_sec[valid]
         f_sec = f_sec / np.nanmedian(f_sec)
         
         phase_sec = fold_phase_centered(t_sec, t0_init, p_init, in_days=True)
         in_known_sec = _compute_known_transit_mask(t_sec, known_transits, candidate_period=p_init)
         tr_mask = (np.abs(phase_sec) < (0.65 * dur_init)) | in_known_sec
-        f_flat = tukey_biweight_detrend(t_sec, f_sec, window_days=0.75, mask=tr_mask)
+        f_flat = tukey_biweight_detrend(t_sec, f_sec, window_days=detrend_win_days, mask=tr_mask)
 
         if np.any(in_known_sec) and np.any(~in_known_sec):
             t_sec = t_sec[~in_known_sec]
@@ -609,15 +645,14 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
     sort_idx = np.argsort(t)
     t, f = t[sort_idx], f[sort_idx]
     
-    # Pre-clip >4-sigma stellar flares and extreme single-cadence downward glitches
-    med_raw = float(np.nanmedian(f))
-    mad_raw = float(1.4826 * np.nanmedian(np.abs(f - med_raw)) + 1e-12)
-    clean_clip = (f < (med_raw + 4.0 * mad_raw)) & (f > (med_raw - 8.0 * mad_raw))
-    t, f = t[clean_clip], f[clean_clip]
-    
+    t, f = _clip_flux_preserving_transits(t, f, t0_init, p_init, dur_init)
+
     fine_p_grid = np.linspace(p_init * 0.995, p_init * 1.005, 6000)
     bls = BoxLeastSquares(t, f)
-    bls_res = bls.power(fine_p_grid, np.linspace(max(0.025, dur_init * 0.7), min(0.25, dur_init * 1.3), 10))
+    dur_clamped = float(np.clip(dur_init, 0.025, 0.35))
+    dur_lo = max(0.025, min(0.345, dur_clamped * 0.7))
+    dur_hi = min(0.35, max(dur_lo + 0.005, dur_clamped * 1.3))
+    bls_res = bls.power(fine_p_grid, np.linspace(dur_lo, dur_hi, 10))
     best_idx = int(np.nanargmax(bls_res.power))
     p_ref = float(bls_res.period[best_idx])
     t0_ref = float(bls_res.transit_time[best_idx])
@@ -675,20 +710,27 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
     dur_ratio_kepler = (days_to_hours(dur_fit)) / max(nom_max_dur_hr, 0.1)
     
     print(f"[3/4] Scanning Full-Orbit Secondary Eclipse across all out-of-transit phases...")
-    # Decision: Cp rule only (item 31.1). Same inputs as the diagnostic scan below.
+    # Decision: Cp rule only (item 31.1 + Audit #8). Cp SNR/phase also feed VPS and is_clean so the
+    # raw single-maximum scan truly decides nothing.
+    cp_details = {}
     cp_is_eb, cp_sec_snr, cp_sec_depth_ppm, cp_sec_phi, cp_z_crit = cp_secondary_scan()(
-        t, f, p_ref, t0_ref, dur_fit, depth_init_ppm
+        t, f, p_ref, t0_ref, dur_fit, depth_init_ppm, details=cp_details
     )
     is_sec_eb = bool(cp_is_eb)
-    # Diagnostic only: raw single-maximum scan. Its SNR and phase still feed the VPS
-    # secondary-significance component unchanged; its flag is persisted but decides nothing.
-    raw_sec_is_eb, sec_snr, sec_depth_ppm, sec_phi, z_crit = scan_full_orbit_secondary_eclipse(
+    # Item 63.4 (CODEX-H4): a scan that could not test the orbit decided nothing; "not EB" is then unknown.
+    sec_not_eval_reason = cp_details.get("not_evaluated_reason") if not cp_is_eb else None
+    cp_eb_show = f"{NOT_EVALUATED} ({sec_not_eval_reason})" if sec_not_eval_reason is not None else str(is_sec_eb)
+    sec_snr = float(cp_sec_snr) if np.isfinite(cp_sec_snr) else 0.0
+    sec_center_phi = float(cp_sec_phi) if np.isfinite(cp_sec_phi) else 0.5
+    sec_depth_ppm = float(cp_sec_depth_ppm) if np.isfinite(cp_sec_depth_ppm) else 0.0
+    # Diagnostic only: raw single-maximum scan is persisted in sec_raw_* fields and never feeds VPS or gates.
+    raw_sec_is_eb, raw_sec_snr, raw_sec_depth_ppm, raw_sec_phi, z_crit = scan_full_orbit_secondary_eclipse(
         t, f, p_ref, t0_ref, dur_fit, depth_init_ppm
     )
-    sec_center_phi = sec_phi if np.isfinite(sec_phi) else 0.5
     discovery_sec_is_eb, discovery_sec_source = discovery_secondary_decision(cand_row)
     # Unknown discovery Cp decision -> unknown disagreement, never a definite flag.
-    sec_stage_disagreement = None if discovery_sec_is_eb is None else bool(is_sec_eb != discovery_sec_is_eb)
+    sec_stage_disagreement = (None if discovery_sec_is_eb is None or sec_not_eval_reason is not None
+                              else bool(is_sec_eb != discovery_sec_is_eb))
     
     print(f"[4/4] Querying Gaia DR3 neighborhood, NSS two-body & VizieR TESS EB catalogs...")
     gaia_contam = query_gaia_contamination(tic_id, depth_init_ppm)
@@ -740,10 +782,12 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         disposition = "SUSPECT / UNPHYSICALLY NARROW TRANSIT"
     elif dur_ratio_kepler > 1.38:
         disposition = "SUSPECT / UNPHYSICALLY LONG TRANSIT (Subgiant/Blend)"
-    elif is_clean:
-        disposition = "TIER-2 HEURISTIC SCREEN PASS (candidate; no calibrated FP-risk estimate)"
-    else:
+    elif not is_clean:
         disposition = "SUSPECT / GRAZING OR CONTAMINATED"
+    elif sec_not_eval_reason is not None:
+        disposition = REVIEW_SECONDARY_NOT_EVALUATED     # item 63.4: never a pass on an untested secondary
+    else:
+        disposition = "TIER-2 HEURISTIC SCREEN PASS (candidate; no calibrated FP-risk estimate)"
 
     # S3.10 (item 39.1, 39.2): a failed fit is not an operational error. Nothing built on the
     # initial guesses is published; only a negative flag that does not need the fit is kept.
@@ -765,7 +809,7 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
     print(f"      -> Radius (fit={fit_converged}, fallback explicitly flagged): Rp = {show['rp_console']} (Rp/R* = {show['rp_rs']})")
     print(f"      -> Impact Parameter: b = {show['b']} | Duration / Nom_Kepler = {dur_ratio_kepler:.2f}")
     print(f"      -> Secondary Eclipse: Depth = {sec_depth_ppm:.0f} ppm at Phase {sec_center_phi:.2f} (SNR = {sec_snr:.2f} sigma)")
-    print(f"      -> Cp EB decision: {is_sec_eb} (Phase {cp_sec_phi:.2f}, {cp_sec_snr:.2f} sigma, z_crit {cp_z_crit:.2f}); "
+    print(f"      -> Cp EB decision: {cp_eb_show} (Phase {cp_sec_phi:.2f}, {cp_sec_snr:.2f} sigma, z_crit {cp_z_crit:.2f}); "
           f"discovery {discovery_sec_is_eb} ({discovery_sec_source}); stage disagreement {sec_stage_disagreement}")
     print(f"      -> Gaia DR3 Neighbors (120\"): {show['neighbours_console']}")
     if ne["tess_eb"]:
@@ -874,7 +918,7 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         f"  Limb Darkening:  u1 = {u1_est:.2f}, u2 = {u2_est:.2f} (Teff={teff:.0f} K)\n\n"
         f"FALSE POSITIVE FALSIFICATION TESTS:\n"
         f"  Secondary Ecl:   {sec_depth_ppm:.0f} ppm ({sec_snr:.2f} sigma at Phase {sec_center_phi:.2f})\n"
-        f"  Cp EB Decision:  {is_sec_eb} (stage disagreement: {sec_stage_disagreement})\n"
+        f"  Cp EB Decision:  {cp_eb_show} (stage disagreement: {sec_stage_disagreement})\n"
         f"  TESS EB Match:   {show['eb_match']}\n"
         f"  Gaia NSS Orbit:  {show['nss_match']}\n"
         f"  Odd/Even Diff:   {cand_row.get('odd_even_sigma', 'N/A')} sigma\n"
@@ -889,7 +933,8 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
     
     plt.tight_layout()
     os.makedirs(vet_dir, exist_ok=True)
-    out_img = os.path.join(vet_dir, f"dossier_TIC_{tic_id}.png")
+    dossier_stem = signal_tag if signal_tag else f"TIC_{tic_id}"
+    out_img = os.path.join(vet_dir, f"dossier_{dossier_stem}.png")
     plt.savefig(out_img, dpi=160)
     plt.close(fig)
     
@@ -928,12 +973,15 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
         "sec_cp_depth_ppm": round(float(cp_sec_depth_ppm), 1),
         "sec_cp_phase": round(float(cp_sec_phi), 3),
         "sec_cp_z_crit": round(float(cp_z_crit), 3),
-        "sec_raw_depth_ppm": round(float(sec_depth_ppm), 1),
-        "sec_raw_depth_ratio": round(float(sec_depth_ppm) / depth_init_ppm, 4),
+        "sec_raw_snr_sigma": round(float(raw_sec_snr), 2),
+        "sec_raw_phase": round(float(raw_sec_phi) if np.isfinite(raw_sec_phi) else 0.5, 3),
+        "sec_raw_depth_ppm": round(float(raw_sec_depth_ppm), 1),
+        "sec_raw_depth_ratio": round(float(raw_sec_depth_ppm) / depth_init_ppm, 4),
         "sec_raw_rule_is_eb": bool(raw_sec_is_eb),
         "sec_discovery_is_eb": discovery_sec_is_eb,
         "sec_discovery_decision_source": discovery_sec_source,
         "sec_stage_disagreement": sec_stage_disagreement,
+        "secondary_not_evaluated_reason": sec_not_eval_reason or "",
         "is_known_tess_eb": gaia_contam.get("is_tess_eb", False),
         "gaia_nss_type": gaia_contam.get("gaia_nss_type"),
         "flux_contam_percent": round(gaia_contam["contamination_ratio"] * 100, 2),
@@ -950,6 +998,9 @@ def deep_vet_target(cand_row: dict, vet_dir: str = None) -> dict | None:
 
 FIT_STATUS_FAILED = "FAILED"
 INCOMPLETE_FIT_FAILED = "INCOMPLETE_FIT_FAILED"
+# Item 63.4: converged fit, every flag clean, but the Cp secondary scan could not test the orbit. Never set on a
+# failed fit (fit_failed_disposition is unchanged): Antares Stage 3A would read any non-INCOMPLETE label there as REJECT.
+REVIEW_SECONDARY_NOT_EVALUATED = "REVIEW_SECONDARY_NOT_EVALUATED"
 # Columns computed from the transit fit; after a failed fit they would hold the initial guesses.
 FIT_DERIVED_FIELDS = ("fitted_depth_ppm", "fitted_duration_hours", "fitted_rp_earth",
                       "impact_param_b", "dur_to_kepler_max")
@@ -1096,7 +1147,8 @@ PLEIADES_SUMMARY_COLS = (
     "refined_period_days", "refined_t0_btjd", "fitted_depth_ppm",
     "fitted_duration_hours", "fitted_rp_earth", "impact_param_b",
     "dur_to_kepler_max", "stitched_primary_snr", "secondary_snr_sigma",
-    "sec_eclipse_phase", *SEC_DIAGNOSTIC_FIELDS, "is_known_tess_eb", "gaia_nss_type",
+    "sec_eclipse_phase", *SEC_DIAGNOSTIC_FIELDS, "secondary_not_evaluated_reason",  # item 63.4; "" on a CLI failure row
+    "is_known_tess_eb", "gaia_nss_type",
     "flux_contam_percent", "neb_capable_neighbors", "sectors_stitched",
     "error_message",
 )
@@ -1123,6 +1175,7 @@ def cli_failure_record(row, tic_val: str, operational_status: str, error_message
         "sec_snr_threshold": float("nan"),
         "sec_penalty_applied": None,
         "vps_clean_criterion": "",
+        "secondary_not_evaluated_reason": "",
         "input_period_days": float(row.get("period_days", float("nan"))),
         "input_t0_btjd": float(row.get("t0_btjd", float("nan"))),
         "input_depth_ppm": float(row.get("depth_ppm", float("nan"))),
@@ -1153,12 +1206,22 @@ if __name__ == "__main__":
     from vps_contract import VPS_PRODUCER_NAME
     # the CLI block must run in an isolated namespace (test_merge_shards C1)
     import pleiades as _pleiades_mod
-    from pleiades import PLEIADES_SUMMARY_COLS, cli_failure_record, sync_pleiades_mast_products
+    from candidate_membership import filter_valid_candidates
+    from pleiades import PLEIADES_SUMMARY_COLS, cli_failure_record, pleiades_signal_tag, sync_pleiades_mast_products
     parser = argparse.ArgumentParser(description=f"Pleiades Tier-2 Deep Vetting {PIPELINE_VERSION}")
     parser.add_argument("--input-csv", type=str, default=INPUT_CSV, help="Input candidates CSV report")
     parser.add_argument("--output-dir", type=str, default=VET_DIR, help="Output directory for vetting dossiers")
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted Pleiades run only when identity matches")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy Tier-2 execution (CD-V93-04)")
     args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] pleiades.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness; uncalibrated VPS & fit uncertainties). Use Tier 1 + tools/generate_dossier.py, "
+            "or pass --allow-uncalibrated-legacy (or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy pleiades.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
 
     input_csv = args.input_csv
     vet_dir = args.output_dir
@@ -1188,12 +1251,37 @@ if __name__ == "__main__":
         sync_pleiades_mast_products(bound_run, vet_dir)
         df_cands = pd.read_csv(input_csv, dtype={"tic_id": str})
         print(f"Loaded {len(df_cands)} candidates from '{input_csv}' for Pleiades Tier-2 Deep Vetting {PIPELINE_VERSION}.")
+        df_cands, df_skipped_non_cand = filter_valid_candidates(df_cands)
+        if len(df_skipped_non_cand) > 0:
+            skipped_tics = [
+                str(r.get("tic_id", "")).split(".")[0].strip()
+                for _, r in df_skipped_non_cand.iterrows()
+            ]
+            print(
+                f"[!] Filtered out {len(df_skipped_non_cand)} REVIEW/non-candidate row(s) before Pleiades vetting: "
+                f"{', '.join(skipped_tics)}"
+            )
         vet_results = []
         _pleiades_mod._ACTIVE_BOUND_RUN = bound_run
+        tic_norm_series = df_cands["tic_id"].apply(
+            lambda v: str(v).split(".")[0].strip() if pd.notna(v) else ""
+        ) if "tic_id" in df_cands.columns else pd.Series(dtype=str)
+        tic_counts = tic_norm_series.value_counts().to_dict()
+        seen_tags: set[str] = set()
         try:
-            for _, row in df_cands.iterrows():
+            for row_idx, row in df_cands.iterrows():
                 tic_val = str(row["tic_id"]).split(".")[0].strip() if pd.notna(row.get("tic_id")) else ""
-                item_path = os.path.join(vet_dir, f"pleiades_record_TIC_{tic_val}.json")
+                is_multi = tic_counts.get(tic_val, 0) > 1
+                sig_tag = pleiades_signal_tag(
+                    tic_val,
+                    period_days=row.get("period_days"),
+                    t0_btjd=row.get("t0_btjd"),
+                    multi_signal=is_multi,
+                )
+                if sig_tag in seen_tags:
+                    sig_tag = f"{sig_tag}_r{row_idx}"
+                seen_tags.add(sig_tag)
+                item_path = os.path.join(vet_dir, f"pleiades_record_{sig_tag}.json")
                 if args.resume and tic_val and os.path.exists(item_path):
                     saved_item = bound_run.load_verified_item_record(
                         item_path,
@@ -1233,7 +1321,10 @@ if __name__ == "__main__":
                     continue
                 res = None
                 try:
-                    res = deep_vet_target(row.to_dict(), vet_dir=vet_dir)
+                    if is_multi:
+                        res = deep_vet_target(row.to_dict(), vet_dir=vet_dir, signal_tag=sig_tag)
+                    else:
+                        res = deep_vet_target(row.to_dict(), vet_dir=vet_dir)
                     if res is not None:
                         vet_results.append(res)
                     else:
@@ -1242,9 +1333,9 @@ if __name__ == "__main__":
                     print(f"[!] Error vetting TIC {tic_val}: {e}")
                     vet_results.append(cli_failure_record(row, tic_val, "ERROR", str(e)))
                 if tic_val:
-                    item_payload = {"tic_id": tic_val, "record": vet_results[-1], "has_dossier": False}
+                    item_payload = {"tic_id": tic_val, "signal_tag": sig_tag, "record": vet_results[-1], "has_dossier": False}
                     if vet_results[-1].get("operational_status") == "SUCCESS":
-                        dossier_path = os.path.abspath(os.path.join(vet_dir, f"dossier_TIC_{tic_val}.png"))
+                        dossier_path = os.path.abspath(os.path.join(vet_dir, f"dossier_{sig_tag}.png"))
                         if os.path.isfile(dossier_path):
                             item_payload["has_dossier"] = True
                             item_payload["dossier_path"] = dossier_path

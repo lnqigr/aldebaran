@@ -112,8 +112,214 @@ def _download_spoc_sector(lk, tic_id, sector, flux_column):
     return np.asarray(lc.time.btjd, dtype=float), flux, flux_err, _pipeline_aperture_pixels(tpf)
 
 
+def _detrend_sap_oot_local(times, flux, in_transit, t0_btjd, period, dur_days, baseline):
+    """Transit-masked local out-of-transit continuum detrender for SPOC SAP_FLUX (Audit #9).
+
+    Applies per-transit local quadratic detrending on out-of-transit shoulders around each transit epoch
+    (handling sinusoidal stellar rotation and TESS orbital ramps with zero curvature bias), with chunked
+    biweight/running-median fallback outside transit neighborhoods. Exact constant identity on flat or
+    tiny synthetic arrays.
+    """
+    oot_all = ~in_transit
+    # R7-04: do NOT use a sector-wide flat shortcut (distant flat OOT islands must never bypass
+    # local per-transit support validation); exact-flat identity is evaluated locally per epoch below.
+    win_days = max(0.75, 3.0 * float(dur_days))
+
+    order = np.argsort(times)
+    t_s = times[order]
+    f_s = flux[order]
+    oot_s = oot_all[order]
+    trend_s = np.full_like(f_s, baseline, dtype=float)
+
+    # Split across downlink / momentum-dump gaps (> 0.5 d) so ramps never bleed across orbits.
+    gap_idx = np.where(np.diff(t_s) > 0.5)[0] + 1
+    chunks = np.split(np.arange(t_s.size), gap_idx)
+
+    # Baseline smooth trend across each contiguous orbit chunk
+    for idxs in chunks:
+        if idxs.size == 0:
+            continue
+        t_c = t_s[idxs]
+        f_c = f_s[idxs]
+        oot_c = oot_s[idxs]
+        n_oot = int(np.sum(oot_c))
+        if n_oot < 5:
+            loc = float(np.median(f_c[oot_c])) if n_oot > 0 else baseline
+            trend_s[idxs] = loc if (np.isfinite(loc) and loc > 0) else baseline
+            continue
+        t_oot = t_c[oot_c]
+        f_oot = f_c[oot_c]
+        half_w = 0.5 * win_days
+        left = np.searchsorted(t_oot, t_oot - half_w, side="left")
+        right = np.searchsorted(t_oot, t_oot + half_w, side="right")
+        tr_oot = np.empty_like(f_oot)
+        for j in range(n_oot):
+            seg = f_oot[left[j]:right[j]]
+            tr_oot[j] = float(np.median(seg)) if seg.size > 0 else baseline
+        bad = (~np.isfinite(tr_oot)) | (tr_oot <= 0)
+        if np.any(bad):
+            loc_med = float(np.median(f_oot))
+            fill_val = loc_med if (np.isfinite(loc_med) and loc_med > 0) else baseline
+            tr_oot = np.where(bad, fill_val, tr_oot)
+        trend_s[idxs] = np.interp(t_c, t_oot, tr_oot)
+
+    # Refine each individual transit window with progressive-degree Tukey biweight IRLS.
+    # For one-sided edge transits (R3-11 / R4-05), evaluate model-order extrapolation sensitivity
+    # max(|p2 - p1|, |p3 - p2|) across the unobserved transit gap. Insufficient local shoulder
+    # support (< 12 weighted points or span < max(0.5*T14, 0.03 d)) is treated as an unavailable
+    # error bound (fail-closed). Any rejected epoch is masked as NaN so unbounded edge cadences
+    # can never enter phase folding even when another epoch in the sector is two-sided; if no
+    # supported epoch remains in the sector, raise ValueError fail-closed.
+    half_fit_win = min(max(2.2 * float(dur_days), 0.06), 0.22)
+    half_apply_win = 2.05 * float(dur_days)
+    max_one_sided_extrap_frac = 2.5e-3
+    min_one_sided_shoulder_span = max(0.5 * float(dur_days), 0.03)
+    rejected_s = np.zeros(t_s.size, dtype=bool)
+    n_two_sided_transits = 0
+    n_bounded_one_sided_transits = 0
+    unbounded_one_sided_transits: list[float] = []
+
+    for idxs in chunks:
+        if idxs.size == 0:
+            continue
+        t_c = t_s[idxs]
+        f_c = f_s[idxs]
+        oot_c = oot_s[idxs]
+        ep_min = int(np.floor((t_c[0] - t0_btjd) / period))
+        ep_max = int(np.ceil((t_c[-1] - t0_btjd) / period))
+        for ep in range(ep_min, ep_max + 1):
+            t_mid = t0_btjd + ep * period
+            dt_c = t_c - t_mid
+            apply_m = np.abs(dt_c) <= half_apply_win
+            in_tr_ep = np.abs(dt_c) <= 0.6 * float(dur_days)
+            if not np.any(apply_m) or not np.any(in_tr_ep):
+                continue
+            fit_m = oot_c & (np.abs(dt_c) <= half_fit_win)
+            n_fit = int(np.sum(fit_m))
+            if n_fit < 6 or np.unique(dt_c[fit_m]).size < 6:
+                rejected_s[idxs[apply_m]] = True
+                unbounded_one_sided_transits.append(float("inf"))
+                continue
+            x_fit = dt_c[fit_m]
+            y_fit = f_c[fit_m]
+            has_left = bool(np.any(x_fit < -0.5 * dur_days))
+            has_right = bool(np.any(x_fit > 0.5 * dur_days))
+            one_sided = not (has_left and has_right)
+            if not one_sided:
+                n_two_sided_transits += 1
+                # R7-04: exact-flat local shortcut only when transit has two-sided local OOT support
+                if float(np.ptp(y_fit)) == 0.0 and float(y_fit[0]) > 0.0 and np.isfinite(y_fit[0]):
+                    trend_s[idxs[apply_m]] = float(y_fit[0])
+                    continue
+                deg = 4 if n_fit >= 40 else (3 if n_fit >= 24 else (2 if n_fit >= 12 else 1))
+            else:
+                near_lim = min(0.6 * float(dur_days) + max(1.2 * float(dur_days), 0.08), 0.22)
+                near_m = fit_m & (np.abs(dt_c) <= near_lim)
+                if int(np.sum(near_m)) >= 6 and np.unique(dt_c[near_m]).size >= 6:
+                    x_fit = dt_c[near_m]
+                    y_fit = f_c[near_m]
+                    n_fit = int(x_fit.size)
+                # R7-04: local one-sided flat shortcut still requires >=12 unique OOT timestamps and span
+                if (
+                    float(np.ptp(y_fit)) == 0.0
+                    and float(y_fit[0]) > 0.0
+                    and np.isfinite(y_fit[0])
+                    and n_fit >= 12
+                    and np.unique(x_fit).size >= 12
+                    and float(np.ptp(x_fit)) >= min_one_sided_shoulder_span
+                ):
+                    n_bounded_one_sided_transits += 1
+                    trend_s[idxs[apply_m]] = float(y_fit[0])
+                    continue
+                deg = 3 if n_fit >= 24 else (2 if n_fit >= 12 else (1 if n_fit >= 6 else 0))
+            try:
+                w = np.ones(n_fit, dtype=float)
+                coeffs = None
+                for it in range(7):
+                    deg_it = min(2, deg) if it == 0 else (min(3, deg) if it == 1 else deg)
+                    keep_w = w > 1e-6
+                    if int(np.sum(keep_w)) < deg_it + 2:
+                        break
+                    coeffs = np.polyfit(x_fit[keep_w], y_fit[keep_w], deg_it, w=np.sqrt(w[keep_w]))
+                    resid = y_fit - np.polyval(coeffs, x_fit)
+                    med_r = float(np.median(resid))
+                    mad_r = float(1.4826 * np.median(np.abs(resid - med_r)))
+                    scale = max(mad_r, 5e-5 * abs(baseline))
+                    u = (resid - med_r) / (4.685 * scale)
+                    w_new = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+                    if int(np.sum(w_new > 1e-6)) < deg + 2:
+                        break
+                    w = w_new
+                if coeffs is None:
+                    if one_sided:
+                        rejected_s[idxs[apply_m]] = True
+                        unbounded_one_sided_transits.append(float("inf"))
+                    continue
+                dt_app = dt_c[apply_m]
+                if not one_sided:
+                    pred = np.polyval(coeffs, dt_app)
+                else:
+                    # R3-11 / R4-05: Quantify one-sided model-order extrapolation sensitivity across
+                    # the unobserved transit gap using weighted deg=1, deg=2, and deg=3 fits.
+                    # Insufficient local shoulder support cannot establish a finite error bound -> fail closed.
+                    keep_w = w > 1e-6
+                    xw, yw, sw = x_fit[keep_w], y_fit[keep_w], np.sqrt(w[keep_w])
+                    dt_gap = dt_c[in_tr_ep]
+                    shoulder_span = float(np.ptp(xw)) if xw.size >= 2 else 0.0
+                    # R8-05: require >= 12 unique weighted timestamps (repeated timestamps cannot fake support)
+                    if xw.size < 12 or np.unique(xw).size < 12 or shoulder_span < min_one_sided_shoulder_span:
+                        rejected_s[idxs[apply_m]] = True
+                        unbounded_one_sided_transits.append(float("inf"))
+                        continue
+                    p1 = np.polyval(np.polyfit(xw, yw, 1, w=sw), dt_gap)
+                    p2 = np.polyval(np.polyfit(xw, yw, 2, w=sw), dt_gap)
+                    discrep = float(np.max(np.abs(p2 - p1)))
+                    if xw.size >= 24:
+                        p3 = np.polyval(np.polyfit(xw, yw, 3, w=sw), dt_gap)
+                        discrep = max(discrep, float(np.max(np.abs(p3 - p2))))
+                    if (not np.isfinite(discrep)) or discrep > max_one_sided_extrap_frac * abs(baseline):
+                        rejected_s[idxs[apply_m]] = True
+                        unbounded_one_sided_transits.append(discrep / abs(baseline) if np.isfinite(discrep) else float("inf"))
+                        continue
+                    n_bounded_one_sided_transits += 1
+                    pred = np.polyval(coeffs, dt_app)
+                if np.all(np.isfinite(pred)) and np.all(pred > 0):
+                    trend_s[idxs[apply_m]] = pred
+                elif one_sided:
+                    rejected_s[idxs[apply_m]] = True
+                    unbounded_one_sided_transits.append(float("inf"))
+            except Exception:
+                if one_sided:
+                    rejected_s[idxs[apply_m]] = True
+                    unbounded_one_sided_transits.append(float("inf"))
+                continue
+
+    if unbounded_one_sided_transits and (n_two_sided_transits + n_bounded_one_sided_transits) == 0:
+        finite_err = [x for x in unbounded_one_sided_transits if np.isfinite(x)]
+        if finite_err:
+            worst_msg = f"model-order discrepancy ({max(finite_err) * 1e6:.0f} ppm)"
+        else:
+            worst_msg = "insufficient one-sided shoulder support (unbounded error)"
+        raise ValueError(
+            f"ONE_SIDED_EDGE_TRANSIT_UNBOUNDED_EXTRAPOLATION: one-sided transit extrapolation "
+            f"{worst_msg} exceeds {max_one_sided_extrap_frac*1e6:.0f} ppm limit; "
+            f"depth is unusable for quantitative TRICERATOPS likelihood input."
+        )
+
+    trend = np.empty_like(trend_s)
+    trend[order] = trend_s
+    rejected = np.empty_like(rejected_s)
+    rejected[order] = rejected_s
+    bad_out = ((~np.isfinite(trend)) | (trend <= 0)) & (~rejected)
+    if np.any(bad_out):
+        trend = np.where(bad_out, baseline, trend)
+    if np.any(rejected):
+        trend = np.where(rejected, np.nan, trend)
+    return trend
+
+
 def _normalize_sap_sector(times, flux, errors, t0_btjd, period, dur_days):
-    """Scale each aperture product before combining; preserve errors in the same units."""
+    """Detrend and scale each SAP aperture product before combining; preserve errors in the same units."""
     times, flux, errors = (np.asarray(x, dtype=float) for x in (times, flux, errors))
     if times.ndim != 1 or flux.shape != times.shape or errors.shape != times.shape:
         raise ValueError("SAP time/flux/error arrays must be aligned one-dimensional arrays.")
@@ -128,7 +334,9 @@ def _normalize_sap_sector(times, flux, errors, t0_btjd, period, dur_days):
     baseline = float(np.median(flux[oot]))
     if not np.isfinite(baseline) or baseline <= 0:
         raise ValueError("SAP sector has no positive finite reference flux.")
-    return flux / baseline, errors / baseline, baseline
+    in_transit = np.abs(dt) <= 0.6 * dur_days
+    trend = _detrend_sap_oot_local(times, flux, in_transit, t0_btjd, period, dur_days, baseline)
+    return flux / trend, errors / trend, baseline
 
 
 def run_triceratops_validation(tic_id, period, t0_btjd, duration_hours, depth_ppm, sectors, n_mc=5, n_bins=60, results_dir: str = None, flux_column: str = "sap_flux"):
@@ -199,8 +407,8 @@ def run_triceratops_validation(tic_id, period, t0_btjd, duration_hours, depth_pp
         phase = fold_phase_centered(time_all, t0_btjd, period, in_days=False)
         dt_days = phase * period
 
-        # Crop to transit window: [-2.0 * duration, +2.0 * duration]
-        win_mask = np.abs(dt_days) <= (2.0 * dur_days)
+        # Crop to transit window: [-2.0 * duration, +2.0 * duration], excluding masked/rejected epochs (R4-05)
+        win_mask = (np.abs(dt_days) <= (2.0 * dur_days)) & np.isfinite(f_raw) & np.isfinite(e_raw)
         dt_win = dt_days[win_mask]
         f_win = f_raw[win_mask]
         e_win = e_raw[win_mask]
@@ -216,13 +424,17 @@ def run_triceratops_validation(tic_id, period, t0_btjd, duration_hours, depth_pp
         
         for i in range(n_bins):
             m_bin = (dt_win >= bins[i]) & (dt_win < bins[i+1])
-            n_pts = np.sum(m_bin)
+            n_pts = int(np.sum(m_bin))
             if n_pts >= 3:
                 med_val = float(np.nanmedian(f_win[m_bin]))
-                sem_val = float(np.nanstd(f_win[m_bin]) / np.sqrt(n_pts)) if n_pts > 1 else float(np.nanmedian(e_win[m_bin]))
+                sem_val = float(np.nanstd(f_win[m_bin]) / np.sqrt(n_pts)) if n_pts > 1 else 0.0
+                prop_err = float(np.sqrt(np.nansum(e_win[m_bin] ** 2)) / n_pts)
+                eff_err = max(sem_val, prop_err)
+                if not np.isfinite(eff_err) or eff_err <= 0.0:
+                    eff_err = float(np.nanmedian(e_win[m_bin]))
                 b_time.append(bin_cents[i])
                 b_flux.append(med_val)
-                b_err.append(sem_val)
+                b_err.append(eff_err)
                 
         time_binned = np.array(b_time, dtype=float)
         flux_binned = np.array(b_flux, dtype=float)
@@ -255,6 +467,8 @@ def run_triceratops_validation(tic_id, period, t0_btjd, duration_hours, depth_pp
 
         # Representative flux uncertainty (scalar float for TRICERATOPS)
         flux_err_scalar = float(np.nanmedian(b_err) / norm_factor)
+        if not np.isfinite(flux_err_scalar) or flux_err_scalar <= 0.0:
+            raise ValueError(f"Effective binned photometric error is not positive finite: {flux_err_scalar}.")
         
         print(f"   -> Phase-folded binned profile: {len(time_binned)} points (RAM footprint: ~{132169 * len(time_binned) * 8 / (1024**2):.1f} MB)")
         print(f"   -> Effective binned photometric error: {flux_err_scalar*1e6:.1f} ppm")
@@ -579,8 +793,17 @@ if __name__ == '__main__':
     parser.add_argument("--mc", type=int, default=5, help="Number of Monte Carlo iterations")
     parser.add_argument("--bins", type=int, default=60, help="Number of phase bins across transit window")
     parser.add_argument("--resume", action="store_true", help="Resume interrupted --auto run only when identity matches")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy Tier-4 execution (CD-V93-04)")
     
     args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] validate_triceratops.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness; depends on live TRILEGAL CGI). Use Tier 1 + tools/generate_dossier.py, or pass "
+            "--allow-uncalibrated-legacy (or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy validate_triceratops.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
     if args.auto:
         validate_auto(n_mc=args.mc, n_bins=args.bins, top_csv=args.top_csv, results_dir=args.results_dir, resume=args.resume)
     else:

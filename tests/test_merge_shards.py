@@ -1026,7 +1026,7 @@ class TestDownstreamOrchestrationSafety(unittest.TestCase):
             ]).to_csv(inp, index=False)
 
             oldargv = sys.argv
-            sys.argv = ["pleiades.py", "--input-csv", inp, "--output-dir", cliout]
+            sys.argv = ["pleiades.py", "--allow-uncalibrated-legacy", "--input-csv", inp, "--output-dir", cliout]
             def injected_fail(*args, **kwargs):
                 raise RuntimeError("deliberate fit failure")
 

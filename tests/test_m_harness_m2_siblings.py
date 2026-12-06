@@ -8,7 +8,7 @@ import numpy as np
 
 from m_harness import estimands as E, runner
 import test_m_harness_estimands as T
-from test_m_harness_item46 import outcome
+from test_m_harness_m1_family_exhaustion import outcome
 
 
 def inputs(multi=True):

@@ -147,7 +147,7 @@ class TestCliRows(unittest.TestCase):
             pd.DataFrame([{"tic_id": "12345", "period_days": 2.5, "t0_btjd": 4000.0,
                            "duration_hours": 1.5, "depth_ppm": 500.0}]).to_csv(inp, index=False)
             old_argv = sys.argv
-            sys.argv = ["pleiades.py", "--input-csv", inp, "--output-dir", out]
+            sys.argv = ["pleiades.py", "--allow-uncalibrated-legacy", "--input-csv", inp, "--output-dir", out]
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     exec(compile(ast.Module(body=[block], type_ignores=[]), "pleiades.py:main", "exec"),

@@ -222,11 +222,14 @@ def discover_local_code_dependencies(
     base_dir: Union[str, Path],
     entry_filenames: Sequence[str],
 ) -> List[str]:
-    """Transitively discover local .py dependencies imported by entry_filenames under base_dir."""
+    """Transitively discover local .py dependencies imported by entry_filenames under base_dir. A local package (a
+    directory with __init__.py, e.g. aldebaran_core) contributes every .py file below it, recursively."""
     import ast
 
     root = Path(base_dir)
     local_mods = {p.stem: p.name for p in root.glob("*.py") if p.is_file()}
+    local_pkgs = {d.name: sorted(f.relative_to(root).as_posix() for f in d.rglob("*.py") if "__pycache__" not in f.parts)
+                  for d in root.iterdir() if d.is_dir() and (d / "__init__.py").is_file()}
     visited: List[str] = []
     seen = set()
     queue = [name for name in entry_filenames if (root / name).is_file()]
@@ -249,10 +252,16 @@ def discover_local_code_dependencies(
                     mod = alias.name.split(".")[0]
                     if mod in local_mods and local_mods[mod] not in seen:
                         queue.append(local_mods[mod])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mod = node.module.split(".")[0]
-                if mod in local_mods and local_mods[mod] not in seen:
-                    queue.append(local_mods[mod])
+                    queue.extend(f for f in local_pkgs.get(mod, ()) if f not in seen)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    mod = node.module.split(".")[0]
+                    if mod in local_mods and local_mods[mod] not in seen:
+                        queue.append(local_mods[mod])
+                    queue.extend(f for f in local_pkgs.get(mod, ()) if f not in seen)
+                if node.level and len(Path(fname).parts) > 1:
+                    pkg = Path(fname).parts[0]
+                    queue.extend(f for f in local_pkgs.get(pkg, ()) if f not in seen)
     return sorted(set(visited))
 
 
@@ -596,19 +605,27 @@ class BoundRun:
         sector: Optional[int] = None,
         product_type: Optional[str] = None,
         expected_sha256: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        allow_purged: bool = False,
         save: bool = True,
     ) -> Dict[str, Any]:
         """Record a MAST product file with its SHA256; detect if a previously recorded file changed."""
         abs_p = os.path.abspath(str(path))
-        if not os.path.isfile(abs_p):
+        purged = False
+        if os.path.isfile(abs_p):
+            digest = sha256_file(abs_p)
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise RunIdentityError(
+                    f"STALE_MAST_PRODUCT: MAST product '{abs_p}' changed since sidecar was written "
+                    f"(expected {expected_sha256}, got {digest})"
+                )
+            size = os.path.getsize(abs_p)
+        elif allow_purged and expected_sha256:
+            digest = str(expected_sha256)
+            size = int(size_bytes) if size_bytes is not None else None
+            purged = True
+        else:
             raise RunIdentityError(f"MAST_PRODUCT_MISSING: '{abs_p}' does not exist")
-        digest = sha256_file(abs_p)
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise RunIdentityError(
-                f"STALE_MAST_PRODUCT: MAST product '{abs_p}' changed since sidecar was written "
-                f"(expected {expected_sha256}, got {digest})"
-            )
-        size = os.path.getsize(abs_p)
         products = self.data.setdefault("mast_products", {})
         existing = products.get(abs_p)
         if existing is not None and existing.get("sha256") != digest:
@@ -625,6 +642,8 @@ class BoundRun:
             "product_type": product_type,
             "recorded_at": _utc_now_iso(),
         }
+        if purged:
+            entry["purged_from_cache"] = True
         products[abs_p] = entry
         if save:
             self.save()

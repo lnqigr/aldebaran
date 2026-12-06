@@ -39,7 +39,7 @@ def transform_preflight(*, manifest_path, config_path, root, scratch, out, repo=
         row = dict(host=h, case_id='n1_' + h['tic_id'], arm='N1')
         try:
             with tempfile.TemporaryDirectory(prefix='m4-preflight-', dir=scratch) as tmp:
-                job, prepared = cr.prepare_case(row, root, Path(tmp), config['injection_python'], repo)
+                job, prepared = cr.prepare_case(row, root, Path(tmp), config['injection_python'], repo, **cr._v93_kw(cr.v93_of(config)))
                 rows.append(dict(tic_id=h['tic_id'], passed=True, invariants=prepared['transform'],
                                  transformed_case=job['case']))
         except Exception as exc:
@@ -93,7 +93,7 @@ def run(ald, *, manifest_path, config_path, prereg, preflight_path, prior_tables
         input_spec=plan)
     ledger, items = [], {}
     try:
-        gate = cr.noise_pregate(ald, manifest, root, scratch, bound, out)
+        gate = cr.noise_pregate(ald, manifest, root, scratch, bound, out, **cr._v93_kw(cr.v93_of(config)))
         for row in plan:
             if gate['gate']['blocks_m4']:
                 ledger.append(dict(case_id=row['case_id'], arm=row['arm'], status='NOT_RUN',

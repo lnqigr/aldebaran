@@ -82,6 +82,8 @@ import lightkurve as lk
 from astroquery.mast import Observations, Catalogs
 import known_signals
 import run_identity as ri
+from aldebaran_core import preprocess as v93_pre, search as v93_search, multisector as v93_ms
+from aldebaran_core import vetting as v93_vet, pixel_gaia as v93_pixel
 from lightcurve_helpers import (  # C9: shared copies, see lightcurve_helpers.py
     to_numpy, calc_max_keplerian_duration_hours, compute_keplerian_duration_bounds_hours)
 
@@ -253,45 +255,89 @@ def vr_tpf_maps(t, flux, period, t0, dur):
         z = d_i / sig
     bad = ~np.isfinite(z) | (sig <= 0)
     d_i = np.where(np.isfinite(d_i), d_i, 0.0); z = np.where(bad, 0.0, z); sig = np.where(bad, np.inf, sig)
-    return dict(dI=d_i, sigma=sig, z=z, n_in=int(np.max(n_in)), n_out=int(np.max(n_out)))
+    return dict(dI=d_i, sigma=sig, z=z, n_in=int(np.max(n_in)), n_out=int(np.max(n_out)), valid_mask=~bad)
 
 
 def vr_tpf_decide(d_i, sig, z, aperture):
     """Item 14 order: off-target test first, then weak localization, then dipole. Returns (outcome, reason, info).
 
-    outcome is 'REJECT', 'REVIEW' or 'PASS'. Interpretations recorded in the report: the off-target peak is the
-    off-aperture pixel with the largest dI; other off-aperture pixels with z >= 3.5 and z_diff >= 2 go to REVIEW.
+    Always computes the full metric vector (no early return before recording off-target/weak/dipole metrics).
+    Degenerate apertures (zero finite valid pixels) return explicit NOT_EVALUATED instead of PASS.
     """
+    d_i = np.asarray(d_i, float)
+    sig = np.asarray(sig, float)
+    z = np.asarray(z, float)
     ap = np.asarray(aperture, bool); off = ~ap
     nr, nc = ap.shape
-    in_flat = np.where(ap, d_i, -np.inf)
+    valid_ap = ap & np.isfinite(d_i) & np.isfinite(sig) & (sig > 0) & np.isfinite(z)
+    n_finite_in_ap = int(np.sum(valid_ap))
+    if n_finite_in_ap == 0:
+        info = dict(
+            in_max_pixel=None, dI_in_max=None, z_in_star=None, z_in_min=None,
+            dipole_ratio_min=None, n_finite_in_ap=0, off_peak_pixel=None,
+            z_off_peak=None, z_diff_peak=None, off_peak_is_border=None,
+            vr_tpf_status='NOT_EVALUATED',
+        )
+        return "NOT_EVALUATED", "TPF_DEGENERATE_APERTURE", info
+
+    in_flat = np.where(valid_ap, d_i, -np.inf)
     i_max = np.unravel_index(int(np.argmax(in_flat)), ap.shape)
     def zdiff(ix):
         return float((d_i[ix] - d_i[i_max]) / np.sqrt(sig[ix] ** 2 + sig[i_max] ** 2))
-    info = dict(in_max_pixel=[int(i_max[1]), int(i_max[0])], dI_in_max=float(d_i[i_max]), z_in_star=float(np.max(np.where(ap, z, -np.inf))))
-    if np.any(off):
-        off_flat = np.where(off, d_i, -np.inf)
+
+    d_in_max = float(d_i[i_max])
+    z_in_star = float(np.max(np.where(valid_ap, z, -np.inf)))
+    z_in_min = float(np.min(np.where(valid_ap, z, np.inf)))
+    d_in_min = float(np.min(np.where(valid_ap, d_i, np.inf)))
+    dipole_ratio_min = float(d_in_min / d_in_max) if d_in_max > 0 else None
+
+    info = dict(
+        in_max_pixel=[int(i_max[1]), int(i_max[0])],
+        dI_in_max=d_in_max,
+        z_in_star=z_in_star,
+        z_in_min=z_in_min,
+        dipole_ratio_min=dipole_ratio_min,
+        n_finite_in_ap=n_finite_in_ap,
+        off_peak_pixel=None,
+        z_off_peak=None,
+        z_diff_peak=None,
+        off_peak_is_border=None,
+        vr_tpf_status='OK',
+    )
+
+    valid_off = off & np.isfinite(d_i) & np.isfinite(sig) & (sig > 0) & np.isfinite(z)
+    off_decision = None
+    if np.any(valid_off):
+        off_flat = np.where(valid_off, d_i, -np.inf)
         ip = np.unravel_index(int(np.argmax(off_flat)), ap.shape)
-        zd = zdiff(ip); info.update(off_peak_pixel=[int(ip[1]), int(ip[0])], z_off_peak=float(z[ip]), z_diff_peak=zd)
+        zd = zdiff(ip)
+        is_border = not (1 <= ip[0] <= nr - 2 and 1 <= ip[1] <= nc - 2)
+        info.update(off_peak_pixel=[int(ip[1]), int(ip[0])], z_off_peak=float(z[ip]),
+                    z_diff_peak=zd, off_peak_is_border=bool(is_border))
         if z[ip] >= 5.0 and zd >= 3.0:
-            interior = 1 <= ip[0] <= nr - 2 and 1 <= ip[1] <= nc - 2
-            if interior:
-                return "REJECT", f"Off-target source! Pixel (col={ip[1]}, row={ip[0]}) z={z[ip]:.1f}, z_diff={zd:.1f} -> BEB", info
-            return "REVIEW", f"REVIEW_TPF_EDGE_OR_MARGINAL: border pixel (col={ip[1]}, row={ip[0]}) z={z[ip]:.1f}, z_diff={zd:.1f}", info
-        for ix in zip(*np.nonzero(off & (z >= 3.5))):
-            zd_x = zdiff(ix)
-            if zd_x >= 2.0:
-                return "REVIEW", f"REVIEW_TPF_EDGE_OR_MARGINAL: pixel (col={ix[1]}, row={ix[0]}) z={z[ix]:.1f}, z_diff={zd_x:.1f}", info
-    if info["z_in_star"] < 3.0:
+            if not is_border:
+                off_decision = ("REJECT", f"Off-target source! Pixel (col={ip[1]}, row={ip[0]}) z={z[ip]:.1f}, z_diff={zd:.1f} -> BEB")
+            else:
+                off_decision = ("REVIEW", f"REVIEW_TPF_EDGE_OR_MARGINAL: border pixel (col={ip[1]}, row={ip[0]}) z={z[ip]:.1f}, z_diff={zd:.1f}")
+        else:
+            for ix in zip(*np.nonzero(valid_off & (z >= 3.5))):
+                zd_x = zdiff(ix)
+                if zd_x >= 2.0:
+                    off_decision = ("REVIEW", f"REVIEW_TPF_EDGE_OR_MARGINAL: pixel (col={ix[1]}, row={ix[0]}) z={z[ix]:.1f}, z_diff={zd_x:.1f}")
+                    break
+
+    if off_decision is not None:
+        return off_decision[0], off_decision[1], info
+    if z_in_star < 3.0:
         return "PASS", "OK_WEAK_LOCALIZATION", info
-    dip = ap & (d_i < -0.25 * d_i[i_max]) & (z <= -4.0)
+    dip = valid_ap & (d_i < -0.25 * d_in_max) & (z <= -4.0)
     if np.any(dip):
         ix = tuple(int(v[0]) for v in np.nonzero(dip))
         return "REVIEW", f"REVIEW_TPF_DIPOLE_JITTER: pixel (col={ix[1]}, row={ix[0]}) z={z[ix]:.1f}", info
     return "PASS", "OK", info
 
 
-PIPELINE_VERSION = "v9.0"
+PIPELINE_VERSION = "0.9.3-dev"  # AUD-13: was "v9.0"; version scheme 0.x (owner 2026-11-23), stage-independent; written to candidate records and the run header
 CANDIDATE_SCHEMA_VERSION = "v1.1"
 
 CANDIDATE_COLUMNS = [
@@ -412,16 +458,49 @@ PREFERRED_SECTORS = [
     106, 105, 104, 103, 102, 101, 100, 99
 ]
 
-# Multi-Node PBS Array Coordinator (v8.0 Zero-Lock Sharding)
+# Multi-Node PBS Array Coordinator (v8.0 Zero-Lock Sharding) + Explicit Pilot/Run Overrides (P1-01)
+def _parse_int_csv_env(name: str) -> list:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return []
+    out = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok:
+            out.append(int(tok))
+    return out
+
+
+def load_excluded_pilot_sectors(exclusion_path: Optional[str] = None) -> frozenset:
+    """R2-08 / R3-09 / R4-01: Read and strictly validate pilot_sector_exclusions.json.
+
+    Fails closed (FileNotFoundError if missing, ValueError if schema-invalid) when an explicit
+    path or ALDEBARAN_EXCLUSION_LEDGER is set.
+    """
+    explicit_env = os.environ.get("ALDEBARAN_EXCLUSION_LEDGER", "").strip()
+    path = exclusion_path if exclusion_path is not None else explicit_env
+    if not path:
+        return frozenset()
+    from aldebaran_core.pilot_exclusions import parse_pilot_exclusion_ledger
+    return parse_pilot_exclusion_ledger(path)["sectors"]
+
+
+PROTECTED_SECTORS = frozenset(_parse_int_csv_env("ALDEBARAN_PROTECTED_SECTORS")) | load_excluded_pilot_sectors()
+_EXPLICIT_SECTORS = _parse_int_csv_env("ALDEBARAN_SECTOR") or _parse_int_csv_env("ALDEBARAN_PREFERRED_SECTORS")
 ARRAY_IDX = int(os.environ.get("PBS_ARRAY_INDEX", "0"))
-if ARRAY_IDX > 0:
+if _EXPLICIT_SECTORS:
+    PREFERRED_SECTORS = list(_EXPLICIT_SECTORS)
+    OUTPUT_DIR = os.environ.get("ALDEBARAN_OUTPUT_DIR") or os.path.join("tess_results", f"sector_{PREFERRED_SECTORS[0]}")
+    DEFAULT_WORKERS = 8
+    DEFAULT_TARGETS = 15000
+elif ARRAY_IDX > 0:
     target_sec = PREFERRED_SECTORS[(ARRAY_IDX - 1) % len(PREFERRED_SECTORS)]
     PREFERRED_SECTORS = [target_sec]
-    OUTPUT_DIR = os.path.join("tess_results", f"sector_{target_sec}")
+    OUTPUT_DIR = os.environ.get("ALDEBARAN_OUTPUT_DIR") or os.path.join("tess_results", f"sector_{target_sec}")
     DEFAULT_WORKERS = 8
     DEFAULT_TARGETS = 15000
 else:
-    OUTPUT_DIR = "tess_results"
+    OUTPUT_DIR = os.environ.get("ALDEBARAN_OUTPUT_DIR") or "tess_results"
     DEFAULT_WORKERS = 16
     DEFAULT_TARGETS = 1000
 
@@ -435,6 +514,8 @@ HISTORY_FILE = os.path.join(OUTPUT_DIR, "scanned_tics.txt")
 CATALOG_CACHE_FILE = os.path.join("tess_results", "known_catalog_cache.txt")
 TOI_EPHEMERIS_CACHE_FILE = os.path.join("tess_results", "toi_ephemerides_cache.json")
 KNOWN_SIGNALS_REGISTRY_CACHE_FILE = os.path.join("tess_results", "known_signals_registry.json")
+STELLAR_GAIA_CACHE_FILE = os.environ.get("ALDEBARAN_STELLAR_GAIA_CACHE", "")
+_STELLAR_GAIA_CACHE_MEM = {"path": None, "mtime_ns": None, "data": {}}
 SEARCH_TOI_COMPANIONS = os.environ.get("ALDEBARAN_SEARCH_TOI_COMPANIONS", "1").lower() not in ("0", "false", "no")
 GLOBAL_TOI_EPHEMERIDES = {}
 GLOBAL_KNOWN_SIGNALS_REGISTRY = None
@@ -534,6 +615,7 @@ def configure_environment(
     catalog_cache_file: str = None,
     toi_ephemeris_cache_file: str = None,
     known_signals_registry_cache_file: str = None,
+    stellar_gaia_cache_file: str = None,
 ):
     """
     Explicitly configure pipeline paths and global catalog context.
@@ -542,7 +624,7 @@ def configure_environment(
     known signals registry context, cache file locations, and run identifiers for isolated artifact generation.
     """
     global OUTPUT_DIR, LOG_FILE, EVENTS_LOG_FILE, REPORT_FILE, HISTORY_FILE, GLOBAL_TOI_EPHEMERIDES, CURRENT_RUN_ID, ARCHIVAL_DIAGNOSTICS_FILE, GLOBAL_KNOWN_SIGNALS_REGISTRY
-    global CATALOG_CACHE_FILE, TOI_EPHEMERIS_CACHE_FILE, KNOWN_SIGNALS_REGISTRY_CACHE_FILE
+    global CATALOG_CACHE_FILE, TOI_EPHEMERIS_CACHE_FILE, KNOWN_SIGNALS_REGISTRY_CACHE_FILE, STELLAR_GAIA_CACHE_FILE
     if run_id is not None:
         CURRENT_RUN_ID = run_id
     if output_dir is not None:
@@ -565,13 +647,20 @@ def configure_environment(
         TOI_EPHEMERIS_CACHE_FILE = toi_ephemeris_cache_file
     if known_signals_registry_cache_file is not None:
         KNOWN_SIGNALS_REGISTRY_CACHE_FILE = known_signals_registry_cache_file
+    if stellar_gaia_cache_file is not None:
+        STELLAR_GAIA_CACHE_FILE = stellar_gaia_cache_file
     if any(x is not None for x in (toi_ephemerides, known_signals_registry, catalog_cache_file, toi_ephemeris_cache_file, known_signals_registry_cache_file)):
         reset_known_signal_cache_status()
 
 
 RUN_CONFIG_NAMES = ("OUTPUT_DIR", "LOG_FILE", "EVENTS_LOG_FILE", "REPORT_FILE", "HISTORY_FILE", "ARCHIVAL_DIAGNOSTICS_FILE",
                     "CURRENT_RUN_ID", "GLOBAL_TOI_EPHEMERIDES", "GLOBAL_KNOWN_SIGNALS_REGISTRY", "CATALOG_CACHE_FILE",
-                    "TOI_EPHEMERIS_CACHE_FILE", "KNOWN_SIGNALS_REGISTRY_CACHE_FILE")
+                    "TOI_EPHEMERIS_CACHE_FILE", "KNOWN_SIGNALS_REGISTRY_CACHE_FILE", "STELLAR_GAIA_CACHE_FILE",
+                    "PROTECTED_SECTORS",
+                    "RC2_SWITCHES", "RC2_RECORD_ALL_GATES",
+                    "V93_GAIA_CACHE_PATH", "V93_GAIA_CACHE_SHA256",
+                    "V93_SINGLE_SDE_THRESHOLD", "V93_MULTISECTOR_SDE_THRESHOLD",
+                    "V93_JOINT_MAX_SECTORS", "V93_JOINT_MAX_SPAN_DAYS", "V93_SEARCH_WINDOW_DAYS")
 
 
 def run_config() -> dict:
@@ -597,19 +686,30 @@ class AnalysisResult(tuple):
     """
     4-element tuple (tic_id, status_code, message, cand_data) preserving strict
     backwards-compatibility for unpacking, while providing result-owned metadata
-    for current attempt isolation (run_id, attempt_id, archival_diagnostic, archival_diagnostics).
+    for current attempt isolation (run_id, attempt_id, archival_diagnostic, archival_diagnostics,
+    extra_candidates for multi-planet systems).
     """
-    def __new__(cls, tic_id, status, message, cand_data, run_id=None, attempt_id=None, archival_diagnostics=None):
+    def __new__(cls, tic_id, status, message, cand_data, run_id=None, attempt_id=None, archival_diagnostics=None,
+                degradations=None, extra_candidates=None):
         return super().__new__(cls, (tic_id, status, message, cand_data))
 
-    def __init__(self, tic_id, status, message, cand_data, run_id=None, attempt_id=None, archival_diagnostics=None):
+    def __init__(self, tic_id, status, message, cand_data, run_id=None, attempt_id=None, archival_diagnostics=None,
+                 degradations=None, extra_candidates=None):
         self.run_id = run_id
         self.attempt_id = attempt_id
         self.archival_diagnostics = list(archival_diagnostics or [])
         self.archival_diagnostic = self.archival_diagnostics[-1] if self.archival_diagnostics else None
+        self.degradations = list(degradations or [])  # AUD-12, empty on a nominal run
+        self.extra_candidates = list(extra_candidates or [])
+
+    @property
+    def all_candidates(self) -> list:
+        """All independent passing candidate dicts for this host (primary + multi-planet extras)."""
+        return ([self[3]] + list(self.extra_candidates)) if self[3] is not None else list(self.extra_candidates)
 
     def __reduce__(self):
-        return (AnalysisResult, (self[0], self[1], self[2], self[3], self.run_id, self.attempt_id, self.archival_diagnostics))
+        return (AnalysisResult, (self[0], self[1], self[2], self[3], self.run_id, self.attempt_id,
+                                 self.archival_diagnostics, self.degradations, self.extra_candidates))
 
 
 def record_archival_diagnostic(target_diag: dict):
@@ -634,9 +734,7 @@ def record_archival_diagnostic(target_diag: dict):
         diag_copy["timestamp"] = datetime.now(timezone.utc).isoformat()
     line = json.dumps(diag_copy) + "\n"
     try:
-        with open(ARCHIVAL_DIAGNOSTICS_FILE, "a", encoding="utf-8") as f:
-            f.write(line)
-            f.flush()
+        _locked_append_text(ARCHIVAL_DIAGNOSTICS_FILE, line)
     except Exception as exc:
         raise RuntimeError(
             f"Failed to persist archival vetting diagnostic to '{ARCHIVAL_DIAGNOSTICS_FILE}': {exc}"
@@ -716,6 +814,78 @@ SUPPRESSED_FAILURES_FILENAME = "suppressed_failures.jsonl"
 SUPPRESSED_FAILURE_COUNTS = {}
 
 
+def _acquire_file_lock(lock_fh):
+    """Acquire an advisory exclusive OS file lock on lock_fh (POSIX fcntl or Windows msvcrt)."""
+    try:
+        import fcntl
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        return "fcntl"
+    except ImportError:
+        import msvcrt
+        lock_fh.seek(0)
+        for _ in range(2000):
+            try:
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return "msvcrt"
+            except OSError:
+                time.sleep(0.005)
+        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+        return "msvcrt"
+
+
+def _release_file_lock(lock_fh, backend):
+    try:
+        if backend == "fcntl":
+            import fcntl
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        elif backend == "msvcrt":
+            import msvcrt
+            lock_fh.seek(0)
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def _locked_append_text(path: str, text: str) -> None:
+    """Append text to a shared JSONL/text sink under an exclusive inter-process file lock."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_path = path + ".lock"
+    with open(lock_path, "a+b") as lock_fh:
+        backend = _acquire_file_lock(lock_fh)
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+        finally:
+            _release_file_lock(lock_fh, backend)
+
+
+def _locked_append_csv_rows(csv_path: str, rows: list) -> None:
+    """Append dict rows to a shared CSV sink under an exclusive inter-process file lock, aligning to existing header."""
+    if not rows:
+        return
+    import csv as _csv
+    parent = os.path.dirname(os.path.abspath(csv_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_path = csv_path + ".lock"
+    with open(lock_path, "a+b") as lock_fh:
+        backend = _acquire_file_lock(lock_fh)
+        try:
+            need_header = (not os.path.exists(csv_path)) or (os.path.getsize(csv_path) == 0)
+            df_rows = pd.DataFrame(rows)
+            if not need_header:
+                with open(csv_path, "r", encoding="utf-8", newline="") as existing_fh:
+                    existing_cols = next(_csv.reader(existing_fh), None)
+                if existing_cols:
+                    df_rows = df_rows.reindex(columns=existing_cols)
+            df_rows.to_csv(csv_path, mode="a", header=need_header, index=False)
+        finally:
+            _release_file_lock(lock_fh, backend)
+
+
 def record_suppressed_failure(site: str, exc: BaseException = None) -> None:
     """Count a failure that a non-decision handler keeps from stopping the run (C1d, OPS-12).
 
@@ -726,10 +896,11 @@ def record_suppressed_failure(site: str, exc: BaseException = None) -> None:
     SUPPRESSED_FAILURE_COUNTS[site] = SUPPRESSED_FAILURE_COUNTS.get(site, 0) + 1
     detail = f"{type(exc).__name__}: {exc}"[:150] if exc is not None else ""
     try:
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        with open(os.path.join(OUTPUT_DIR, SUPPRESSED_FAILURES_FILENAME), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"run_id": str(CURRENT_RUN_ID), "site": str(site), "error": detail,
-                                "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
+        _locked_append_text(
+            os.path.join(OUTPUT_DIR, SUPPRESSED_FAILURES_FILENAME),
+            json.dumps({"run_id": str(CURRENT_RUN_ID), "site": str(site), "error": detail,
+                        "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n",
+        )
     except Exception as write_exc:
         try:
             import sys
@@ -1307,12 +1478,13 @@ def _record_mast_product_evidence(lk_obj, tic_id: str) -> None:
         )
 
 
-def safe_download(search_obj, tic_id: str, download_all: bool = False):
+def safe_download(search_obj, tic_id: str, download_all: bool = False, quality_bitmask=None):
+    read_kwargs = {} if quality_bitmask is None else {'quality_bitmask': quality_bitmask}
     try:
-        res = search_obj.download_all() if download_all else search_obj.download()
+        res = search_obj.download_all(**read_kwargs) if download_all else search_obj.download(**read_kwargs)
     except Exception:
         purge_corrupted_cache(tic_id)
-        res = search_obj.download_all() if download_all else search_obj.download()
+        res = search_obj.download_all(**read_kwargs) if download_all else search_obj.download(**read_kwargs)
     _record_mast_product_evidence(res, tic_id)
     return res
 
@@ -1344,18 +1516,29 @@ def record_target_history(tic_id: str, status_code: str) -> bool:
 
 
 def select_latest_sector_and_targets(sector_list: list, limit: int) -> tuple:
+    limit = int(limit)
+    if limit <= 0:
+        raise ValueError(f"limit must be a positive integer, got {limit}")
     known_catalog_tics, known_eb_tics, toi_ephemerides = load_known_catalogs_and_toi_ephemerides()
     scanned_tics = load_scanned_history() - set(PRIORITY_TICS)
 
     write_log("[5/5] Probing MAST archive for the newest available TESS SPOC sector...")
     chosen_sector = None
     available_tics = []
+    chosen_raw_tics = set()
     raw_count = 0
     toi_in_sec_count = 0
+    known_other_in_sec_count = 0
     novel_count = 0
     toi_host_set = set(toi_ephemerides.keys()) - known_eb_tics
+    # Audit #7: non-EB stars listed in RV (pscomppars) or CTOI catalogs have no TOI ephemeris in
+    # toi_ephemerides; subtracting known_catalog_tics without queuing them silently dropped valid targets.
+    rv_or_ctoi_host_set = (known_catalog_tics - known_eb_tics) - set(toi_ephemerides.keys())
 
     for sec in sector_list:
+        if int(sec) in PROTECTED_SECTORS:
+            write_log(f"      -> Sector {sec}: Skipping protected sector (PROTECTED_SECTORS={sorted(PROTECTED_SECTORS)}).")
+            continue
         try:
             obs_table = Observations.query_criteria(
                 obs_collection="TESS",
@@ -1371,14 +1554,15 @@ def select_latest_sector_and_targets(sector_list: list, limit: int) -> tuple:
             
             # Known TOI candidate/confirmed planetary systems (excluding cataloged EBs)
             toi_in_sec = [t for t in sorted(raw_tics & toi_host_set) if t not in scanned_tics]
+            known_other_in_sec = [t for t in sorted(raw_tics & rv_or_ctoi_host_set) if t not in scanned_tics]
             novel_tics = [t for t in sorted(raw_tics - known_catalog_tics) if t not in scanned_tics]
 
             if SEARCH_TOI_COMPANIONS:
-                # Prioritize known TOI systems at the head of the queue for companion exoplanet discovery
-                combined_unsearched = toi_in_sec + novel_tics
+                # Prioritize known TOI systems, then non-EB RV/CTOI planet hosts, then novel stars
+                combined_unsearched = toi_in_sec + known_other_in_sec + novel_tics
                 write_log(
                     f"      -> Sector {sec}: Found {len(raw_tics)} SPOC stars | "
-                    f"{len(toi_in_sec)} known TOI hosts queued for sibling search | "
+                    f"{len(toi_in_sec)} known TOI hosts + {len(known_other_in_sec)} non-EB RV/CTOI hosts queued | "
                     f"{len(novel_tics)} unsearched novel stars."
                 )
             else:
@@ -1390,8 +1574,10 @@ def select_latest_sector_and_targets(sector_list: list, limit: int) -> tuple:
 
             chosen_sector = sec
             available_tics = combined_unsearched
+            chosen_raw_tics = raw_tics
             raw_count = len(raw_tics)
             toi_in_sec_count = len(toi_in_sec)
+            known_other_in_sec_count = len(known_other_in_sec)
             novel_count = len(novel_tics)
             break
         except Exception as e:
@@ -1403,9 +1589,14 @@ def select_latest_sector_and_targets(sector_list: list, limit: int) -> tuple:
 
     final_queue = []
     for ptic in PRIORITY_TICS:
-        if ptic in known_catalog_tics and ptic not in toi_host_set:
-            write_log(f"      [i] Note: Priority target TIC {ptic} is already listed in catalogs.")
-        final_queue.append(ptic)
+        ptic_clean = str(ptic).strip().lstrip("0")
+        if chosen_raw_tics and ptic_clean not in chosen_raw_tics:
+            write_log(f"      [i] Skipping off-sector priority target TIC {ptic_clean} (not in Sector {chosen_sector}).")
+            continue
+        if ptic_clean in known_catalog_tics and ptic_clean not in toi_host_set and ptic_clean not in rv_or_ctoi_host_set:
+            write_log(f"      [i] Note: Priority target TIC {ptic_clean} is already listed in catalogs.")
+        if ptic_clean not in final_queue:
+            final_queue.append(ptic_clean)
 
     for tic in available_tics:
         if tic not in final_queue:
@@ -1414,7 +1605,7 @@ def select_latest_sector_and_targets(sector_list: list, limit: int) -> tuple:
     n_toi_queued = sum(1 for t in final_queue[:limit] if t in toi_host_set)
     lock_msg = (
         f"Sector {chosen_sector} locked | Total SPOC: {raw_count} | "
-        f"Unsearched: {len(available_tics)} (TOI Hosts: {toi_in_sec_count}, Novel: {novel_count}) | "
+        f"Unsearched: {len(available_tics)} (TOI Hosts: {toi_in_sec_count}, RV/CTOI Hosts: {known_other_in_sec_count}, Novel: {novel_count}) | "
         f"Queued: {min(limit, len(final_queue))} (TOI Sibling Targets: {n_toi_queued})"
     )
     write_log(f"[5/5] {lock_msg}\n")
@@ -1431,14 +1622,207 @@ def _tic_proper_motion_mas_yr(row, names: tuple) -> float:
     return 0.0
 
 
+def _normalize_stellar_gaia_entry(raw_entry: dict) -> dict:
+    """Convert a cached TIC+Gaia record into the canonical get_stellar_and_gaia_params schema."""
+    out = {
+        "r_star": np.nan, "e_r_star": np.nan,
+        "m_star": np.nan, "e_m_star": np.nan,
+        "teff": np.nan, "ruwe": np.nan, "has_params": False,
+        "tic_query_error": None, "gaia_query_error": None,
+    }
+    if not isinstance(raw_entry, dict):
+        return out
+    def _num(val):
+        try:
+            x = float(val)
+            return x if np.isfinite(x) else np.nan
+        except Exception:
+            return np.nan
+    r_val = _num(raw_entry.get("r_star", raw_entry.get("rad")))
+    t_val = _num(raw_entry.get("teff", raw_entry.get("Teff")))
+    er_val = _num(raw_entry.get("e_r_star", raw_entry.get("e_rad")))
+    m_val = _num(raw_entry.get("m_star", raw_entry.get("mass")))
+    em_val = _num(raw_entry.get("e_m_star", raw_entry.get("e_mass")))
+    ruwe_val = _num(raw_entry.get("ruwe"))
+    if np.isfinite(r_val) and r_val > 0 and np.isfinite(t_val) and t_val > 0:
+        out["r_star"] = r_val
+        out["e_r_star"] = er_val if (np.isfinite(er_val) and er_val > 0) else (0.10 * r_val)
+        out["teff"] = t_val
+        m_clean = m_val if (np.isfinite(m_val) and m_val > 0) else (r_val ** 1.1)
+        out["m_star"] = m_clean
+        out["e_m_star"] = em_val if (np.isfinite(em_val) and em_val > 0) else (0.12 * m_clean)
+        out["has_params"] = True
+    if np.isfinite(ruwe_val):
+        out["ruwe"] = ruwe_val
+    if raw_entry.get("tic_query_error"):
+        out["tic_query_error"] = str(raw_entry["tic_query_error"])[:150]
+    if raw_entry.get("gaia_query_error"):
+        out["gaia_query_error"] = str(raw_entry["gaia_query_error"])[:150]
+    return out
+
+
+def _extract_exact_gaia_id_str(raw_val) -> Optional[str]:
+    """Extract an exact integer Gaia source_id string without float64 precision loss (P2-01)."""
+    if raw_val is None or np.ma.is_masked(raw_val):
+        return None
+    if isinstance(raw_val, (bool, np.bool_)):
+        return None
+    if isinstance(raw_val, (int, np.integer)):
+        return str(int(raw_val)) if int(raw_val) > 0 else None
+    if isinstance(raw_val, (bytes, bytearray)):
+        raw_val = raw_val.decode("utf-8", errors="ignore")
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        return s if s.isdigit() and int(s) > 0 else None
+    # Reject floats: IEEE-754 float64 loses precision on 19-digit Gaia DR3 source_ids
+    return None
+
+
+def _load_stellar_gaia_cache(cache_path: str) -> dict:
+    """Load an optional pre-fetched sector TIC+Gaia cache (JSON or CSV), memoized by (path, mtime_ns)."""
+    if not cache_path or not os.path.isfile(cache_path):
+        return {}
+    try:
+        mtime_ns = os.stat(cache_path).st_mtime_ns
+    except OSError:
+        return {}
+    if _STELLAR_GAIA_CACHE_MEM["path"] == cache_path and _STELLAR_GAIA_CACHE_MEM["mtime_ns"] == mtime_ns:
+        return _STELLAR_GAIA_CACHE_MEM["data"]
+    data = {}
+    try:
+        if cache_path.lower().endswith(".csv"):
+            df_cache = pd.read_csv(cache_path)
+            for rec in df_cache.to_dict("records"):
+                tid = str(rec.get("tic_id", rec.get("ID", ""))).strip().lstrip("0")
+                if tid:
+                    data[tid] = rec
+        else:
+            with open(cache_path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            raw_map = payload.get("targets", payload) if isinstance(payload, dict) else {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    tid = str(k).strip().lstrip("0")
+                    if tid and isinstance(v, dict):
+                        data[tid] = v
+    except Exception as exc:
+        record_suppressed_failure("stellar_gaia_cache.load", exc)
+        return {}
+    _STELLAR_GAIA_CACHE_MEM["path"] = cache_path
+    _STELLAR_GAIA_CACHE_MEM["mtime_ns"] = mtime_ns
+    _STELLAR_GAIA_CACHE_MEM["data"] = data
+    return data
+
+
+def prefetch_sector_stellar_gaia_cache(
+    tic_ids: list,
+    out_path: str,
+    chunk_size: int = 500,
+    *,
+    sector: Optional[int] = None,
+) -> dict:
+    """Batch-fetch TIC stellar parameters and Gaia DR3 RUWE for a sector target list and persist JSON cache.
+
+    Preserves exact 64-bit Gaia source_ids (never via pandas iterrows/float64), isolates per-chunk TAP
+    failures with explicit `gaia_query_error` records, and binds target_list_sha256 for cache validation.
+    """
+    clean_tics = sorted({str(t).strip().lstrip("0") for t in tic_ids if str(t).strip().lstrip("0").isdigit()})
+    target_list_sha256 = ri.sha256_bytes("\n".join(clean_tics).encode("utf-8"))
+    targets = {}
+    gaia_id_to_tics = {}
+    step = max(1, int(chunk_size))
+    for i in range(0, len(clean_tics), step):
+        chunk = clean_tics[i:i + step]
+        try:
+            tic_table = Catalogs.query_criteria(catalog="Tic", ID=[int(t) for t in chunk])
+        except (requests.exceptions.SSLError, ssl.SSLError):
+            raise
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"[:150]
+            for tid in chunk:
+                rec = _normalize_stellar_gaia_entry({})
+                rec["tic_query_error"] = err_msg
+                targets[tid] = rec
+            continue
+        for row in tic_table:
+            tid = str(int(to_numpy(row["ID"]))).lstrip("0")
+            entry = {
+                "rad": float(to_numpy(row["rad"])) if "rad" in row.colnames else np.nan,
+                "e_rad": float(to_numpy(row["e_rad"])) if "e_rad" in row.colnames else np.nan,
+                "mass": float(to_numpy(row["mass"])) if "mass" in row.colnames else np.nan,
+                "e_mass": float(to_numpy(row["e_mass"])) if "e_mass" in row.colnames else np.nan,
+                "Teff": float(to_numpy(row["Teff"])) if "Teff" in row.colnames else np.nan,
+                "ruwe": np.nan,
+            }
+            targets[tid] = _normalize_stellar_gaia_entry(entry)
+            if "GAIA" in row.colnames:
+                gid_str = _extract_exact_gaia_id_str(row["GAIA"])
+                if gid_str is not None:
+                    gaia_id_to_tics.setdefault(gid_str, []).append(tid)
+    gaia_ids = sorted(gaia_id_to_tics.keys())
+    for i in range(0, len(gaia_ids), step):
+        gchunk = gaia_ids[i:i + step]
+        in_clause = ",".join(gchunk)
+        adql = f"SELECT source_id, ruwe FROM gaiadr3.gaia_source WHERE source_id IN ({in_clause})"
+        gaia_url = (
+            "https://gea.esac.esa.int/tap-server/tap/sync?REQUEST=doQuery"
+            f"&LANG=ADQL&FORMAT=csv&QUERY={urllib.parse.quote(adql)}"
+        )
+        try:
+            df_g = fetch_csv_with_headers(gaia_url)
+        except (requests.exceptions.SSLError, ssl.SSLError):
+            raise
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"[:150]
+            for gid in gchunk:
+                for tid in gaia_id_to_tics.get(gid, ()):
+                    targets[tid]["gaia_query_error"] = err_msg
+            continue
+        if df_g is not None and not df_g.empty and "source_id" in df_g.columns and "ruwe" in df_g.columns:
+            # P2-01: iterate columnar arrays directly (never df.iterrows(), which casts int64+float64 to float64!)
+            sids = df_g["source_id"].tolist()
+            ruwes = df_g["ruwe"].tolist()
+            for raw_sid, raw_ruwe in zip(sids, ruwes):
+                sid = _extract_exact_gaia_id_str(raw_sid)
+                if sid is None:
+                    continue
+                try:
+                    rval = float(raw_ruwe)
+                except Exception:
+                    continue
+                if np.isfinite(rval):
+                    for tid in gaia_id_to_tics.get(sid, ()):
+                        targets[tid]["ruwe"] = rval
+    payload = {
+        "schema": "stellar_gaia_cache_v1",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "sector": int(sector) if sector is not None else None,
+        "target_list_sha256": target_list_sha256,
+        "n_targets": len(targets),
+        "targets": _evidence_safe(targets),
+    }
+    ri.atomic_write_json(out_path, payload)
+    return targets
+
+
 def get_stellar_and_gaia_params(tic_id: str) -> dict:
     """TIC stellar parameters and Gaia DR3 RUWE for one target.
+
+    Checks local pre-fetched batch cache (STELLAR_GAIA_CACHE_FILE / ALDEBARAN_STELLAR_GAIA_CACHE) first
+    to avoid per-target MAST/ESA TAP calls on full-sector runs.
 
     A failed query is reported, never read as "no parameters" or "no Gaia source" (ARGON_DECISIONS item 29):
     tic_query_error is set when the TIC query or the reading of its row raises, and gaia_query_error when the Gaia
     lookup raises. Each is None on success. An empty TIC result keeps has_params False, and a Gaia query without a
     source keeps RUWE NaN, as before. Certificate errors still propagate (C12).
     """
+    cache_path = STELLAR_GAIA_CACHE_FILE or os.environ.get("ALDEBARAN_STELLAR_GAIA_CACHE", "")
+    if cache_path:
+        cached_map = _load_stellar_gaia_cache(cache_path)
+        tid_key = str(tic_id).strip().lstrip("0")
+        if tid_key in cached_map:
+            return _normalize_stellar_gaia_entry(cached_map[tid_key])
+
     result = {
         "r_star": np.nan, "e_r_star": np.nan,
         "m_star": np.nan, "e_m_star": np.nan,
@@ -1604,27 +1988,20 @@ def compute_odd_even_v2(
                 supported_orbits=[x[0] for x in supported],excluded_orbits=[x[0] for x in events if x[1]<min_cad])
     if no:odd_depth=float(np.mean([x[2] for x in odd]))
     if ne:even_depth=float(np.mean([x[2] for x in even]))
+    dt=np.diff(t[finite]);dt=dt[dt>0]
+    if len(dt):
+        cadence=float(np.median(dt))
+        pure=finite&out_tr&(np.abs(np.abs(phase)-.5*best_p)>max(.06*best_p,1.2*best_dur))
+        noise=v93_vet.oot_block_scatter(t, flat_f, pure, best_dur, min_cad, cadence, baseline, min_oot_blocks)
+        info.update(n_oot_blocks=noise['n_blocks'],cadence_days=cadence,sigma_block_ppm=noise.get('sigma_block_ppm'))
     if no<2 or ne<2:return inconclusive('UNREPLICATED_PARITY_NO_VALIDATED_PRIOR')
     od=np.array([x[2] for x in odd]);ed=np.array([x[2] for x in even])
     nc_o=np.array([x[1] for x in odd]);nc_e=np.array([x[1] for x in even])
-    dt=np.diff(t[finite]);dt=dt[dt>0]
     if not len(dt):return inconclusive('NO_CADENCE_SCALE')
-    cadence=float(np.median(dt))
-    pure=finite&out_tr&(np.abs(np.abs(phase)-.5*best_p)>max(.06*best_p,1.2*best_dur))
     if np.sum(pure)<min_cad*min_oot_blocks:return inconclusive('INSUFFICIENT_OOT_SUPPORT')
     sigma_cad=float(1.4826*np.median(np.abs(flat_f[finite&out_tr]-baseline))*1e6)
-    block_width=.9*best_dur
-    ids=np.flatnonzero(pure);bt=t[ids];bf=flat_f[ids]
-    block_ids=np.floor((bt-bt[0])/block_width).astype(np.int64)
-    # Never join separated OOT islands or bridge a data gap inside a time bin.
-    split=np.flatnonzero((np.diff(block_ids)!=0)|(np.diff(bt)>1.5*cadence))+1
-    depths=[]
-    for inds in np.split(np.arange(len(bt)),split):
-        if len(inds)>=min_cad:
-            depths.append(float((baseline-np.mean(bf[inds]))*1e6))
-    info.update(n_oot_blocks=len(depths),cadence_days=cadence)
-    if len(depths)<min_oot_blocks:return inconclusive('INSUFFICIENT_OOT_BLOCKS')
-    bd=np.array(depths);sigma_block=float(1.4826*np.median(abs(bd-np.median(bd))))
+    if noise['status'] != 'ASSESSED':return inconclusive('INSUFFICIENT_OOT_BLOCKS')
+    sigma_block = noise['sigma_block_ppm']
     var_o=sigma_cad**2*np.sum(1/nc_o)/no**2
     var_e=sigma_cad**2*np.sum(1/nc_e)/ne**2
     oe_oot=float(np.sqrt(max(var_o,sigma_block**2/no)))
@@ -1737,7 +2114,7 @@ def scan_full_orbit_secondary_eclipse(
                 ecc_max_depth = dip_ppm
                 ecc_best_phi = float(phi_c)
                 
-    # Circular zone (|phi - 0.50| <= 0.04): 1 hypothesis test -> threshold SNR > 3.1
+    # Circular zone (|phi - 0.50| <= 0.04): 1 hypothesis test, fixed legacy threshold SNR > 3.1 (the A2 path uses the Sidak z_crit_circ)
     circ_eb = (circ_max_snr > 3.1) and (circ_max_depth > 100.0) and (circ_max_depth >= 0.10 * primary_depth_ppm)
     # Eccentric zone (|phi - 0.50| > 0.04): N independent trials -> Sidak-Bonferroni z_crit
     ecc_eb = (ecc_max_snr > z_crit) and (ecc_max_depth > 100.0) and (ecc_max_depth >= 0.10 * primary_depth_ppm)
@@ -1768,6 +2145,45 @@ def scan_full_orbit_secondary_eclipse(
 
 
 
+def _inter_epoch_floor(err_ppm: float, flux: np.ndarray, orbit: np.ndarray, baseline: float) -> float:
+    """Item 62 (Q58.2): the error of a window mean is never below the scatter of its per-cycle depths (1.4826 MAD over
+    sqrt(n)), taken over the cycles with at least 2 cadences, when at least 4 such cycles exist."""
+    depths = []
+    for u in np.unique(orbit):
+        f_u = flux[orbit == u]
+        if len(f_u) >= 2:
+            depths.append((baseline - np.mean(f_u)) * 1e6)
+    if len(depths) < 4:
+        return err_ppm
+    depths = np.asarray(depths)
+    return float(max(err_ppm, 1.4826 * np.median(np.abs(depths - np.median(depths))) / np.sqrt(len(depths))))
+
+
+def _loo_threshold(k: int, z_zone: float) -> float:
+    """Item 62 (Q58.2): the threshold of a window without its deepest of k >= 2 cycles."""
+    return float(max(2.2, np.sqrt((k - 1) / k) * z_zone - 1.65 / np.sqrt(k - 1)))
+
+
+def _leave_one_epoch_out(flux, orbit, baseline, noise, red_noise):
+    """Item 62 (Q58.2): (K cycles, depth_ppm, snr) of a window without the one cycle that carries the most deficit;
+    (K, None, None) when K < 2 or fewer than 3 cadences remain."""
+    cycles = np.unique(orbit)
+    k = len(cycles)
+    if k < 2:
+        return k, None, None
+    u_max = cycles[int(np.argmax([np.sum(baseline - flux[orbit == u]) for u in cycles]))]
+    keep = orbit != u_max
+    n_loo = int(np.sum(keep))
+    if n_loo < 3:
+        return k, None, None
+    dip = float((baseline - np.mean(flux[keep])) * 1e6)
+    err = (noise * 1e6) / np.sqrt(n_loo)
+    if red_noise is not None:
+        err = v93_vet.mean_error_ppm(err, red_noise, k - 1)
+    err = _inter_epoch_floor(err, flux[keep], orbit[keep], baseline)
+    return k, dip, float(dip / max(err, 1.0))
+
+
 def _scan_full_orbit_secondary_eclipse_cp(
     t: np.ndarray,
     flat_f: np.ndarray,
@@ -1775,7 +2191,8 @@ def _scan_full_orbit_secondary_eclipse_cp(
     t0: float,
     dur: float,
     primary_depth_ppm: float,
-    details: Optional[dict] = None
+    details: Optional[dict] = None,
+    archival_loo: bool = False
 ) -> tuple[bool, float, float, float, float]:
     """
     Scans all out-of-transit orbital phases phi in [min_phi, 1 - min_phi] using a sliding
@@ -1786,6 +2203,10 @@ def _scan_full_orbit_secondary_eclipse_cp(
     even when the circular branch is selected. When circular is selected, best_sec_phase is 0.50.
     SCI-04 (C1): when the scan cannot test the orbit, details["not_evaluated_reason"] says why; the returned values
     and the decision are unchanged, so the caller must read that key to tell "not evaluated" from "no secondary".
+    archival_loo (item 62, Q58.2; Filter 7 only): finite cadences, the inter-epoch MAD floor, and every window over its
+    threshold must stay over a leave-one-epoch-out threshold to make an EB; one window never hides another.
+    details["single_epoch_unconfirmed"] marks a window over threshold that only one cycle supports (K < 2, or under 3
+    cadences left without the deepest cycle).
     """
     phase_0to1 = fold_phase_0to1(t, t0, period)
     dur_phase = dur / period
@@ -1827,29 +2248,84 @@ def _scan_full_orbit_secondary_eclipse_cp(
     circ_max_snr, circ_max_depth = 0.0, 0.0
     ecc_max_snr, ecc_max_depth, ecc_best_phi = 0.0, 0.0, 0.5
     n_windows_evaluated = 0
-    
+    red_noise = None
+    if 'V93_REDNOISE_VETTING' in rc2_switches():
+        red_noise = v93_vet.block_noise(t, flat_f, oot_mask, dur,
+            phase=fold_phase_centered(t, t0, period, in_days=True), orbit_num=compute_orbit_number(t, t0, period),
+            period=period, baseline=oot_baseline)
+        if details is not None:
+            details['v93_block_noise'] = red_noise
+    if archival_loo:
+        # Cycles are cut at phi = 0, outside every window: compute_orbit_number cuts at phi = 0.50, inside the circular ones.
+        orbit_sorted = np.floor((np.asarray(t)[oot_mask] - t0) / period).astype(np.int64)[sort_idx]
+    elif red_noise is not None:
+        orbit_sorted = compute_orbit_number(np.asarray(t)[oot_mask], t0, period)[sort_idx]
+    # VETTING-REPLAY-01 A2 (ARGON_DECISIONS item 13): Sidak threshold over N_eff_circ, white-noise error kept.
+    z_crit_circ, n_eff_circ = vr_z_crit_circ(period, dur)
+    circ_loo, ecc_loo, circ_marg, single_epoch = None, None, None, False
+    # Item 63.2 (Q59.2 / CODEX-H1): track highest-SNR qualifying window per zone when V93_REDNOISE_VETTING is active.
+    _track_qual = (not archival_loo) and (red_noise is not None)
+    circ_qual, ecc_qual = None, None
+
     for phi_c, l_i, r_i in zip(trial_phases, left_idx, right_idx):
         n_pts = r_i - l_i
         if n_pts < 5:
             continue
+        f_win = f_sorted[l_i:r_i]
+        orb_win = orbit_sorted[l_i:r_i] if (red_noise is not None or archival_loo) else None
+        if archival_loo:
+            finite = np.isfinite(f_win)
+            f_win, orb_win = f_win[finite], orb_win[finite]
+            n_pts = len(f_win)
+            if n_pts < 5:
+                continue
         n_windows_evaluated += 1
-        dip_ppm = float((oot_baseline - np.nanmean(f_sorted[l_i:r_i])) * 1e6)
+        dip_ppm = float((oot_baseline - np.nanmean(f_win)) * 1e6)
         err_ppm = (oot_noise * 1e6) / np.sqrt(n_pts)
+        if red_noise is not None:
+            err_ppm = v93_vet.mean_error_ppm(err_ppm, red_noise, len(np.unique(orb_win)))
+        if archival_loo:
+            err_ppm = _inter_epoch_floor(err_ppm, f_win, orb_win, oot_baseline)
         snr = dip_ppm / max(err_ppm, 1.0)
-        
-        if abs(phi_c - 0.50) <= 0.04:
+
+        is_circ = abs(phi_c - 0.50) <= 0.04
+        if archival_loo and dip_ppm > 100.0 and dip_ppm >= 0.10 * primary_depth_ppm:
+            z_zone = z_crit_circ if is_circ else z_crit
+            over = snr > z_zone
+            marginal = is_circ and 3.1 < snr < z_crit_circ
+            if over or marginal:
+                k, dip_loo, snr_loo = _leave_one_epoch_out(f_win, orb_win, oot_baseline, oot_noise, red_noise)
+                if over:
+                    if k < 2 or dip_loo is None:         # one cycle, or under 3 cadences without the deepest one
+                        single_epoch = True
+                    elif (dip_loo is not None and dip_loo > 100.0 and dip_loo >= 0.10 * primary_depth_ppm
+                          and snr_loo >= _loo_threshold(k, z_zone)):
+                        if is_circ:
+                            if circ_loo is None or snr > circ_loo[0]:
+                                circ_loo = (snr, dip_ppm)
+                        elif ecc_loo is None or snr > ecc_loo[0]:
+                            ecc_loo = (snr, dip_ppm, float(phi_c))
+                if (marginal and dip_loo is not None and snr_loo >= 2.0 and dip_loo >= max(100.0, 0.10 * primary_depth_ppm)
+                        and (circ_marg is None or snr > circ_marg[0])):
+                    circ_marg = (snr, dip_ppm)
+
+        if is_circ:
             if snr > circ_max_snr:
                 circ_max_snr = snr
                 circ_max_depth = dip_ppm
+            if _track_qual and snr > z_crit_circ and dip_ppm > 100.0 and dip_ppm >= 0.10 * primary_depth_ppm:
+                if circ_qual is None or snr > circ_qual[0]:
+                    circ_qual = (snr, dip_ppm)
         else:
             if snr > ecc_max_snr:
                 ecc_max_snr = snr
                 ecc_max_depth = dip_ppm
                 ecc_best_phi = float(phi_c)
+            if _track_qual and snr > z_crit and dip_ppm > 100.0 and dip_ppm >= 0.10 * primary_depth_ppm:
+                if ecc_qual is None or snr > ecc_qual[0]:
+                    ecc_qual = (snr, dip_ppm, float(phi_c))
                 
-    # Circular zone (|phi - 0.50| <= 0.04): 1 hypothesis test -> threshold SNR > 3.1
-    # VETTING-REPLAY-01 A2 (ARGON_DECISIONS item 13): Sidak threshold over N_eff_circ, white-noise error kept.
-    z_crit_circ, n_eff_circ = vr_z_crit_circ(period, dur)
+    # Circular zone (|phi - 0.50| <= 0.04): the legacy fixed SNR > 3.1 is replaced here by the Sidak z_crit_circ
     if details is not None:
         details.update(circ_snr=float(circ_max_snr), circ_depth=float(circ_max_depth), z_crit_circ=z_crit_circ, n_eff_circ=n_eff_circ)
         details["n_windows_evaluated"] = int(n_windows_evaluated)
@@ -1857,10 +2333,37 @@ def _scan_full_orbit_secondary_eclipse_cp(
             details["not_evaluated_reason"] = "NON_FINITE_OUT_OF_TRANSIT_FLUX"
         elif n_windows_evaluated == 0:
             details["not_evaluated_reason"] = "NO_PHASE_WINDOW_WITH_5_POINTS"
-    circ_eb = (circ_max_snr > z_crit_circ) and (circ_max_depth > 100.0) and (circ_max_depth >= 0.10 * primary_depth_ppm)
-    # Eccentric zone (|phi - 0.50| > 0.04): N independent trials -> Sidak-Bonferroni z_crit
-    ecc_eb = (ecc_max_snr > z_crit) and (ecc_max_depth > 100.0) and (ecc_max_depth >= 0.10 * primary_depth_ppm)
-    
+        if _track_qual:
+            details.update(
+                circ_qual_snr=None if circ_qual is None else float(circ_qual[0]),
+                circ_qual_depth=None if circ_qual is None else float(circ_qual[1]),
+                ecc_qual_snr=None if ecc_qual is None else float(ecc_qual[0]),
+                ecc_qual_depth=None if ecc_qual is None else float(ecc_qual[1]),
+                ecc_qual_phi=None if ecc_qual is None else float(ecc_qual[2]),
+            )
+    if _track_qual:
+        circ_eb = circ_qual is not None
+        ecc_eb = ecc_qual is not None
+        if circ_eb:
+            circ_max_snr, circ_max_depth = circ_qual
+        if ecc_eb:
+            ecc_max_snr, ecc_max_depth, ecc_best_phi = ecc_qual
+    else:
+        circ_eb = (circ_max_snr > z_crit_circ) and (circ_max_depth > 100.0) and (circ_max_depth >= 0.10 * primary_depth_ppm)
+        # Eccentric zone (|phi - 0.50| > 0.04): N independent trials -> Sidak-Bonferroni z_crit
+        ecc_eb = (ecc_max_snr > z_crit) and (ecc_max_depth > 100.0) and (ecc_max_depth >= 0.10 * primary_depth_ppm)
+    if archival_loo:
+        # Item 62: only windows that survive leave-one-epoch-out may make an EB; their values replace the raw maxima.
+        circ_eb, ecc_eb = circ_loo is not None, ecc_loo is not None
+        if circ_eb:
+            circ_max_snr, circ_max_depth = circ_loo
+        if ecc_eb:
+            ecc_max_snr, ecc_max_depth, ecc_best_phi = ecc_loo
+        if details is not None:
+            details.update(single_epoch_unconfirmed=bool(single_epoch), circ_marg_ok=circ_marg is not None,
+                           circ_marg_snr=None if circ_marg is None else float(circ_marg[0]),
+                           circ_marg_depth=None if circ_marg is None else float(circ_marg[1]))
+
     # ALD-013: Independent circular and eccentric qualifying branches (logical OR).
     # Selection occurs only among qualifying branches. A nonqualifying raw peak in one
     # zone must not suppress an independently qualifying peak in the other zone.
@@ -2037,19 +2540,21 @@ REVIEW_CAP_CAUSES = {
     SECONDARY_NOT_EVALUATED: "SECONDARY_NOT_EVALUATED",
     ARCHIVAL_SECONDARY_NOT_EVALUATED: "ARCHIVAL_SECONDARY_NOT_EVALUATED",
     CENTROID_NOT_EVALUATED: "CENTROID_NOT_EVALUATED_NO_SPATIAL_CHECK",
+    "SINGLE_SECTOR_GREY_ZONE": "SINGLE_SECTOR_GREY_ZONE",  # A(b), last: it never outranks an existing cap
 }
 REVIEW_CAP_STATUS = {
     SECONDARY_NOT_EVALUATED: "REVIEW_SECONDARY_NOT_EVALUATED",
     ARCHIVAL_SECONDARY_NOT_EVALUATED: "REVIEW_ARCHIVAL_SECONDARY_NOT_EVALUATED",
     CENTROID_NOT_EVALUATED: "REVIEW_CENTROID_NOT_EVALUATED",
+    "SINGLE_SECTOR_GREY_ZONE": "REVIEW_SINGLE_SECTOR_GREY_ZONE",
 }
 
 
 def review_caps(secondary_not_evaluated: bool, archival_secondary_not_evaluated: bool,
-                centroid_state: str, tpf_spatial_pass: bool) -> list:
+                centroid_state: str, tpf_spatial_pass: bool, single_sector_grey: bool = False) -> list:
     """Caps that keep an otherwise passing peak at REVIEW, in gate order. Item 38.1: a discovery or archival secondary
     scan NOT_EVALUATED caps the peak (an unchecked anti-EB gate cannot pass). Item 34.1: CENTROID_NOT_EVALUATED caps
-    the peak unless the TPF spatial check evaluated and passed."""
+    the peak unless the TPF spatial check evaluated and passed. A(b): a single-sector grey-zone peak is capped."""
     caps = []
     if secondary_not_evaluated:
         caps.append(SECONDARY_NOT_EVALUATED)
@@ -2057,6 +2562,8 @@ def review_caps(secondary_not_evaluated: bool, archival_secondary_not_evaluated:
         caps.append(ARCHIVAL_SECONDARY_NOT_EVALUATED)
     if not centroid_candidate_allowed(centroid_state, tpf_spatial_pass):
         caps.append(CENTROID_NOT_EVALUATED)
+    if single_sector_grey:
+        caps.append("SINGLE_SECTOR_GREY_ZONE")
     return caps
 
 
@@ -2074,17 +2581,26 @@ TPF_UNAVAILABLE_REASON = "TPF unavailable on MAST"
 INCOMPLETE_TPF_UNAVAILABLE = "INCOMPLETE_TPF_UNAVAILABLE"
 
 
-def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tuple:
+def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10, v93_preprocess: bool = False,
+                              return_sector_ids: bool = False) -> tuple:
     """
-    Extracts arrays while enforcing SPOC quality == 0, reading CROWDSAP crowding metric,
+    Extracts arrays while enforcing the SPOC quality mask (quality == 0 on the v9.2 path; the V93_PREPROCESS path
+    uses the default lightkurve bitmask 175 and a 0.25 d gap rule), reading CROWDSAP crowding metric,
     and trimming thermal/scattered-light ramps around spacecraft downlink gaps.
     """
-    t_list, f_list, ferr_list, dx_list, dy_list, crowd_list = [], [], [], [], [], []
+    t_list, f_list, ferr_list, dx_list, dy_list, crowd_list, sec_list = [], [], [], [], [], [], []
     
     for lc_sec in lc_collection:
         c_val = lc_sec.meta.get("CROWDSAP", 1.0)
         if c_val is not None and np.isfinite(float(c_val)) and float(c_val) > 0:
             crowd_list.append(float(c_val))
+        sec_val = getattr(lc_sec, "sector", None)
+        if sec_val is None and hasattr(lc_sec, "meta") and isinstance(lc_sec.meta, dict):
+            sec_val = lc_sec.meta.get("SECTOR")
+        try:
+            sec_id = int(sec_val) if sec_val is not None and np.isfinite(float(sec_val)) else -1
+        except (TypeError, ValueError):
+            sec_id = -1
             
         t = to_numpy(lc_sec.time)
         f = to_numpy(lc_sec.flux)
@@ -2096,7 +2612,7 @@ def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tu
         
         if hasattr(lc_sec, "quality") and lc_sec.quality is not None:
             qual = np.asarray(lc_sec.quality, dtype=int)
-            q_valid = (qual == 0)
+            q_valid = v93_pre.quality_valid(qual, v93_preprocess)
         else:
             q_valid = np.ones_like(t, dtype=bool)
             
@@ -2109,13 +2625,8 @@ def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tu
         pos1, pos2 = pos1[valid], pos2[valid]
         
         if edge_trim_days > 0 and len(t) > 100:
-            dt = np.diff(t)
-            gap_indices = np.where(dt > 0.04)[0]
-            edge_keep = (t >= (t[0] + edge_trim_days)) & (t <= (t[-1] - edge_trim_days))
-            for g_idx in gap_indices:
-                t_before_gap = t[g_idx]
-                t_after_gap = t[g_idx + 1]
-                edge_keep &= ~((t >= (t_before_gap - edge_trim_days)) & (t <= (t_after_gap + edge_trim_days)))
+            edge_keep = v93_pre.gap_trim_mask(t, edge_trim_days=edge_trim_days,
+                                              gap_days=v93_pre.ORBIT_GAP_DAYS if v93_preprocess else 0.04)
             if np.sum(edge_keep) >= 500:
                 t, f, ferr = t[edge_keep], f[edge_keep], ferr[edge_keep]
                 mom1, mom2 = mom1[edge_keep], mom2[edge_keep]
@@ -2138,6 +2649,7 @@ def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tu
         ferr_list.append(ferr)
         dx_list.append(dx)
         dy_list.append(dy)
+        sec_list.append(np.full(len(t), sec_id, dtype=np.int64))
         
     if not t_list:
         raise ValueError("Insufficient valid cadence points after quality and gap-edge filtering.")
@@ -2146,7 +2658,7 @@ def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tu
     sort_idx = np.argsort(t_all)
     crowdsap = float(np.median(crowd_list)) if crowd_list else 1.0
     
-    return (
+    out = (
         t_all[sort_idx],
         np.concatenate(f_list)[sort_idx],
         np.concatenate(ferr_list)[sort_idx],
@@ -2154,6 +2666,9 @@ def extract_and_stitch_arrays(lc_collection, edge_trim_days: float = 0.10) -> tu
         np.concatenate(dy_list)[sort_idx],
         crowdsap
     )
+    if return_sector_ids:
+        return out + (np.concatenate(sec_list)[sort_idx],)
+    return out
 
 
 def piecewise_savgol_detrend(t: np.ndarray, f: np.ndarray, mask: np.ndarray = None, max_win: int = 601) -> np.ndarray:
@@ -2180,6 +2695,18 @@ def piecewise_savgol_detrend(t: np.ndarray, f: np.ndarray, mask: np.ndarray = No
             
     trend = np.where(np.isfinite(trend) & (trend > 0.1), trend, 1.0)
     return trend
+
+
+V93_SEARCH_WINDOW_DAYS = 1.0  # discovery biweight window: with W >= 3 * T14 the longest trial duration is 0.333 d
+
+
+def _detrend(t, f, mask, switches, duration=None):
+    """The detrender of the three sites (initial search, refined trend, archival): SG-601 as in v9.2.0 or, under
+    V93_BIWEIGHT, a wotan biweight with W >= 3 * T14 (duration given: smallest bank window for it; else the search window)."""
+    if 'V93_BIWEIGHT' not in switches:
+        return piecewise_savgol_detrend(t, f, mask=mask, max_win=601)
+    w = V93_SEARCH_WINDOW_DAYS if duration is None else v93_pre.window_for_duration(duration)
+    return v93_pre.biweight_trend(t, f, w, mask=mask)
 
 
 def clip_upper_outliers(t: np.ndarray, f: np.ndarray, ferr: np.ndarray) -> tuple:
@@ -2282,39 +2809,248 @@ def verify_and_filter_tpf(tic_id: str, sector: int, p_val: float, t0_val: float,
 
 
 
-def _verify_and_filter_tpf_cp(tic_id: str, sector: int, p_val: float, t0_val: float, dur_val: float, known_transits: Optional[list] = None) -> tuple:
+def _read_tpf_header_float(tpf, key):
+    hdu = getattr(tpf, 'hdu', None)
+    val = None
+    if hdu is not None and len(hdu) > 0:
+        val = hdu[0].header.get(key)
+    if val is None and hasattr(tpf, 'meta') and isinstance(tpf.meta, dict):
+        val = tpf.meta.get(key)
     try:
-        tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=sector, exptime=120)
-        if len(tpf_search) == 0:
-            return False, TPF_UNAVAILABLE_REASON, None, None  # item 37: the query succeeded, no product
-            
-        tpf = safe_download(tpf_search[0], tic_id, download_all=False)
-        t_tpf = to_numpy(tpf.time)
-        f_tpf = to_numpy(tpf.flux)
-        aperture = np.asarray(tpf.pipeline_mask, dtype=bool)
-        
-        if not np.any(aperture):
-            return False, "Empty SPOC pipeline aperture mask", None, None
+        fval = float(val) if val is not None else np.nan
+        return fval if np.isfinite(fval) else None
+    except (TypeError, ValueError):
+        return None
 
-        if known_transits:
-            in_known_tpf = compute_known_transit_mask(t_tpf, known_transits)
-            if np.any(in_known_tpf) and np.any(~in_known_tpf):
-                t_tpf = t_tpf[~in_known_tpf]
-                f_tpf = f_tpf[~in_known_tpf]
-            
-        phase = fold_phase_centered(t_tpf, t0_val, p_val, in_days=True)
-        in_transit = np.abs(phase) < (0.45 * dur_val)
-        out_transit = (np.abs(phase) > (0.75 * dur_val)) & (np.abs(phase) < (2.5 * dur_val))
-        
-        if np.sum(in_transit) < 3 or np.sum(out_transit) < 10:
-            return False, "Insufficient TPF cadences in transit window", None, None
-            
-        # VETTING-REPLAY-01 A3 (ARGON_DECISIONS item 14): per-transit baseline, MAD sigma_pix, new test order.
-        maps = vr_tpf_maps(t_tpf, f_tpf, p_val, t0_val, dur_val)
-        if maps is None:
-            return False, "Insufficient TPF cadences in transit window", None, None
+
+def _extract_tpf_target_xy(tpf, aperture, oot_image, t_tpf=None, broken_wcs_px: float = 2.0, return_diag: bool = False):
+    """Return PM-propagated WCS target pixel coordinates when inside expanded aperture and <= broken_wcs_px from ap_xy."""
+    diag = dict(wcs_xy=None, ap_xy=None, wcs_ap_offset_px=None, pmra=0.0, pmdec=0.0,
+                sector_epoch_btjd=None, wcs_fallback_reason=None)
+    try:
+        ring = np.ones(oot_image.shape, bool)
+        if min(oot_image.shape) > 2:
+            ring[1:-1, 1:-1] = False
+        bg = np.nanmedian(oot_image[ring])
+        ow = np.where(aperture, np.maximum(np.nan_to_num(oot_image - bg, nan=0.), 0.), 0.)
+        ap_xy = None
+        if ow.sum() > 0:
+            yy, xx = np.indices(oot_image.shape)
+            ap_xy_arr = np.array([np.sum(xx * ow), np.sum(yy * ow)]) / ow.sum()
+            ap_xy = [float(ap_xy_arr[0]), float(ap_xy_arr[1])]
+            diag['ap_xy'] = ap_xy
+
+        pmra_raw = _read_tpf_header_float(tpf, 'PMRA')
+        pmdec_raw = _read_tpf_header_float(tpf, 'PMDEC')
+        pmra = 0.0 if pmra_raw is None else float(pmra_raw)
+        pmdec = 0.0 if pmdec_raw is None else float(pmdec_raw)
+        diag['pmra'] = pmra
+        diag['pmdec'] = pmdec
+
+        sector_epoch_btjd = None
+        if t_tpf is not None:
+            t_arr = np.asarray(t_tpf, float)
+            fin_t = t_arr[np.isfinite(t_arr)]
+            if len(fin_t):
+                sector_epoch_btjd = float(np.median(fin_t))
+        if sector_epoch_btjd is None:
+            tstart = _read_tpf_header_float(tpf, 'TSTART')
+            tstop = _read_tpf_header_float(tpf, 'TSTOP')
+            if tstart is not None and tstop is not None:
+                sector_epoch_btjd = 0.5 * (tstart + tstop)
+        diag['sector_epoch_btjd'] = sector_epoch_btjd
+
+        wcs = getattr(tpf, 'wcs', None)
+        ra, dec = getattr(tpf, 'ra', None), getattr(tpf, 'dec', None)
+        if wcs is None or ra is None or dec is None or not (np.isfinite(ra) and np.isfinite(dec)):
+            diag['wcs_fallback_reason'] = 'MISSING_WCS_OR_RADEC'
+            return (None, diag) if return_diag else None
+
+        dt_yr = ((sector_epoch_btjd + BTJD_OFFSET) - 2451545.0) / 365.25 if sector_epoch_btjd is not None else 0.0
+        cos_dec = np.cos(np.radians(float(dec)))
+        ra_prop = float(ra) + (pmra * dt_yr) / (3600.0 * 1000.0 * (cos_dec if abs(cos_dec) > 1e-4 else 1.0))
+        dec_prop = float(dec) + (pmdec * dt_yr) / (3600.0 * 1000.0)
+
+        wx, wy = [float(v) for v in wcs.world_to_pixel_values(ra_prop, dec_prop)]
+        if not (np.isfinite(wx) and np.isfinite(wy)):
+            diag['wcs_fallback_reason'] = 'NONFINITE_WCS_COORDS'
+            return (None, diag) if return_diag else None
+        diag['wcs_xy'] = [wx, wy]
+
+        if ap_xy is not None:
+            offset_px = float(np.linalg.norm(np.array([wx, wy]) - np.array(ap_xy)))
+            diag['wcs_ap_offset_px'] = offset_px
+        else:
+            offset_px = None
+
+        ny, nx = aperture.shape
+        ix, iy = int(round(wx)), int(round(wy))
+        support = v93_pixel._dilate_aperture(np.asarray(aperture, bool))
+        if not (0 <= ix < nx and 0 <= iy < ny and support[iy, ix]):
+            diag['wcs_fallback_reason'] = 'WCS_OUTSIDE_EXPANDED_APERTURE'
+            return (None, diag) if return_diag else None
+
+        if offset_px is not None and offset_px > float(broken_wcs_px):
+            diag['wcs_fallback_reason'] = f'WCS_EXCEEDS_THRESHOLD_GT_{broken_wcs_px:.1f}PX'
+            return (None, diag) if return_diag else None
+
+        return ([wx, wy], diag) if return_diag else [wx, wy]
+    except Exception as exc:
+        diag['wcs_fallback_reason'] = f'WCS_ERROR:{type(exc).__name__}'
+        return (None, diag) if return_diag else None
+
+
+def _verify_and_filter_tpf_cp(tic_id: str, sector: int, p_val: float, t0_val: float, dur_val: float, known_transits: Optional[list] = None, *, details=None, joint_sectors=None) -> tuple:
+    try:
+        # Item 57.3(b): under V93_MULTISECTOR_JOINT the discovery sector is tried first and, when its TPF cannot be used,
+        # the other stitched sectors nearest first; without it (or without joint_sectors) only `sector` is read.
+        _order = [int(sector)]
+        if joint_sectors and len(joint_sectors) >= 2 and 'V93_MULTISECTOR_JOINT' in rc2_switches():
+            _order += sorted((int(s) for s in joint_sectors if int(s) != int(sector)), key=lambda s: (abs(s - int(sector)), s))
+        _order = [s for s in _order if s not in PROTECTED_SECTORS]
+        if not _order:
+            if details is not None:
+                details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='PROTECTED_SECTOR_EXCLUDED', n_valid_events=0)
+            return False, TPF_UNAVAILABLE_REASON, None, None
+        _first, _readable, _n_found, _kinds = None, 0, 0, set()
+        _first_not_eval, _skipped_nev = None, []
+        for _sec in _order:
+            tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=_sec, exptime=120)
+            if len(tpf_search) == 0:
+                if len(_order) == 1:
+                    if details is not None:
+                        details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='TPF_UNAVAILABLE_ON_MAST', n_valid_events=0)
+                    return False, TPF_UNAVAILABLE_REASON, None, None  # item 37: the query succeeded, no product
+                continue
+            _n_found += 1
+            try:
+                tpf = safe_download(tpf_search[0], tic_id, download_all=False)
+                t_tpf = to_numpy(tpf.time)
+                f_tpf = to_numpy(tpf.flux)
+                aperture = np.asarray(tpf.pipeline_mask, dtype=bool)
+            except Exception as e:
+                if len(_order) == 1:
+                    raise
+                _first = _first or (None, f"TPF read error: {str(e)[:40]}", None, None)
+                continue
+            _readable += 1
+            if not np.any(aperture):
+                if len(_order) == 1:
+                    if details is not None:
+                        details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='EMPTY_SPOC_APERTURE', n_valid_events=0)
+                    return False, "Empty SPOC pipeline aperture mask", None, None
+                _kinds.add('EMPTY_APERTURE')
+                continue
+
+            if known_transits:
+                in_known_tpf = compute_known_transit_mask(t_tpf, known_transits)
+                if np.any(in_known_tpf) and np.any(~in_known_tpf):
+                    t_tpf = t_tpf[~in_known_tpf]
+                    f_tpf = f_tpf[~in_known_tpf]
+
+            phase = fold_phase_centered(t_tpf, t0_val, p_val, in_days=True)
+            finite_ap = np.any(np.isfinite(f_tpf[:, aperture]), axis=1)
+            in_transit = (np.abs(phase) < (0.45 * dur_val)) & finite_ap
+            out_transit = (np.abs(phase) > (0.75 * dur_val)) & (np.abs(phase) < (2.5 * dur_val)) & finite_ap
+
+            if np.sum(in_transit) < 3 or np.sum(out_transit) < 10:
+                if len(_order) == 1:
+                    if details is not None:
+                        details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='INSUFFICIENT_TPF_CADENCES', n_valid_events=0)
+                    return False, "Insufficient TPF cadences in transit window", None, None
+                _kinds.add('INSUFFICIENT')
+                continue
+            # VETTING-REPLAY-01 A3 (ARGON_DECISIONS item 14): per-transit baseline, MAD sigma_pix, new test order.
+            # P2C2A-R1 P3-1: with several stitched sectors a sector whose maps cannot be built is skipped like any other.
+            maps = vr_tpf_maps(t_tpf, f_tpf, p_val, t0_val, dur_val)
+            if maps is None:
+                if len(_order) == 1:
+                    if details is not None:
+                        details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='INSUFFICIENT_TPF_CADENCES', n_valid_events=0)
+                    return False, "Insufficient TPF cadences in transit window", None, None
+                _kinds.add('INSUFFICIENT')
+                continue
+            # Item 63.3 (Q59.3 / CODEX-H7): evaluate vr_tpf_decide inside _order so a NOT_EVALUATED sector does not
+            # preempt a later decisive sector, while preserving _first_not_eval if no later sector is decisive.
+            outcome, reason, _info = vr_tpf_decide(maps['dI'], maps['sigma'], maps['z'], aperture)
+            if len(_order) > 1:
+                if outcome == 'NOT_EVALUATED':
+                    _skipped_nev.append((int(_sec), str(reason)))
+                    if _first_not_eval is None:
+                        _first_not_eval = (_sec, tpf, t_tpf, f_tpf, aperture, out_transit, maps, outcome, reason, _info)
+                    continue
+                if details is not None:
+                    details['tpf_evaluated_sector'] = int(_sec)
+                    if _skipped_nev:
+                        details['tpf_skipped_not_evaluated'] = _skipped_nev
+            break
+        else:
+            if _first_not_eval is not None:
+                _sec, tpf, t_tpf, f_tpf, aperture, out_transit, maps, outcome, reason, _info = _first_not_eval
+                if details is not None:
+                    details['tpf_evaluated_sector'] = int(_sec)
+                    details['tpf_skipped_not_evaluated'] = _skipped_nev
+            else:
+                # No stitched sector gave a usable TPF (only reachable with more than one sector tried).
+                if details is not None:
+                    details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='INSUFFICIENT_TPF_CADENCES' if _readable else 'TPF_UNAVAILABLE_ON_MAST', n_valid_events=0)
+                if _n_found == 0:
+                    return False, TPF_UNAVAILABLE_REASON, None, None
+                if _readable == 0:
+                    return _first
+                if _kinds == {'EMPTY_APERTURE'}:
+                    # item 60 (Q56.2): every readable stitched TPF has an empty SPOC aperture; the pixel test did not run on any
+                    if details is not None:
+                        details['core_vs_halo'] = dict(status='NOT_EVALUATED', reason='EMPTY_SPOC_APERTURE', n_valid_events=0)
+                    return True, "REVIEW_TPF_NOT_EVALUATED: EMPTY_SPOC_APERTURE", None, None
+                return True, "REVIEW_TPF_NOT_EVALUATED: INSUFFICIENT_TPF_CADENCES", None, None
+
         diff_image = maps['dI']
-        outcome, reason, _info = vr_tpf_decide(maps['dI'], maps['sigma'], maps['z'], aperture)
+        if details is not None:
+            details['vr_tpf_info'] = _info
+            details['vr_tpf_outcome'] = outcome
+            details['vr_tpf_reason'] = reason
+        if outcome == 'NOT_EVALUATED':
+            reason = f'REVIEW_TPF_NOT_EVALUATED: {reason}'
+        sw = rc2_switches()
+        if ('V93_DIFF_IMAGE_CENTROID' in sw or 'V93_DIFF_GAUSS_CENTROID' in sw
+                or 'V93_CORE_VS_HALO' in sw or RC2_RECORD_ALL_GATES):
+            oot_image = np.nanmedian(f_tpf[out_transit], axis=0)
+            target_xy, wcs_diag = _extract_tpf_target_xy(tpf, aperture, oot_image, t_tpf=t_tpf, broken_wcs_px=2.0, return_diag=True)
+            emp_err = v93_pixel.empirical_tpf_2d_errors(t_tpf, f_tpf, p_val, t0_val, dur_val, aperture, maps['dI'], maps['sigma'])
+            centroid_info = v93_pixel.difference_centroid(
+                maps['dI'], maps['sigma'], oot_image, target_xy=target_xy, aperture=aperture, empirical_errors=emp_err)
+            centroid_info.update(wcs_diag)
+            # Also record both WCS and OOT offsets/sigmas when available for exact {1.5, 2.0} px ablation
+            if centroid_info.get('gauss_xy') is not None and centroid_info.get('error_arcsec'):
+                gxy = np.asarray(centroid_info['gauss_xy'], float)
+                gerr = float(centroid_info['error_arcsec'])
+                if wcs_diag.get('wcs_xy') is not None:
+                    w_off = float(np.linalg.norm(gxy - np.asarray(wcs_diag['wcs_xy'], float)) * 21.0)
+                    centroid_info['wcs_gauss_offset_arcsec'] = w_off
+                    centroid_info['wcs_gauss_sigma'] = w_off / gerr
+                if wcs_diag.get('ap_xy') is not None:
+                    o_off = float(np.linalg.norm(gxy - np.asarray(wcs_diag['ap_xy'], float)) * 21.0)
+                    centroid_info['oot_gauss_offset_arcsec'] = o_off
+                    centroid_info['oot_gauss_sigma'] = o_off / gerr
+            tmag = _read_tpf_header_float(tpf, 'TESSMAG')
+            halo_info = v93_pixel.core_vs_halo(t_tpf, f_tpf, aperture, p_val, t0_val, dur_val, tmag=tmag)
+            if details is not None:
+                details['difference_centroid'] = centroid_info
+                details['wcs_diag'] = wcs_diag
+                details['core_vs_halo'] = halo_info
+            # Keep frozen pixel decisions until the S5 trade-off is measured.
+            # New localization evidence is a non-promoting review annotation.
+            if ('V93_DIFF_IMAGE_CENTROID' in sw or 'V93_DIFF_GAUSS_CENTROID' in sw) and outcome == 'PASS':
+                if (centroid_info['status'] == 'ASSESSED'
+                        and (centroid_info.get('gauss_fit_r2') or 0.0) >= 0.60
+                        and centroid_info['outcome'] == 'REVIEW'):
+                    reason = 'REVIEW_DIFF_IMAGE_CENTROID'
+            if 'V93_CORE_VS_HALO' in sw and outcome == 'PASS' and halo_info.get('status') == 'OK':
+                if ((halo_info.get('dF_halo_to_core') or 0.0) > 0.5
+                        and (halo_info.get('SNR_halo') or 0.0) > 4.0
+                        and not halo_info.get('saturation_flag')):
+                    reason = 'REVIEW_CORE_VS_HALO_GHOST'
         if outcome == 'REJECT':
             return False, reason, diff_image, aperture
         return True, reason, diff_image, aperture
@@ -2477,10 +3213,58 @@ def sci74_secondary_stability(t, f, p_ref, t0, dur, depth_ppm, sec_ref, grid_ste
 
 
 # S3.3: the legacy archival gate is retired; this is the accepted Cp gate (PORT-CP-01), the only archival gate.
-RC2_SWITCH_NAMES = frozenset({'A2', 'ARCHIVAL_COVERAGE', 'V_SHAPE_FLAG', 'DEPTH_UPPER', 'DEPTH_FULL_T14'})
+# v9.3 P2a (aldebaran_core): off by default, so RC2_SWITCHES (the v9.2.0 release defaults) is unchanged.
+V93_SWITCH_NAMES = frozenset({'V93_PREPROCESS', 'V93_BIWEIGHT', 'V93_SEARCH_GRID', 'V93_SCALE_SDE', 'V93_ENGINE_BLS',
+                              'V93_ENGINE_TLS', 'V93_ENGINE_TLS_MAD', 'V93_ENGINE_BLS_TLS', 'V93_MULTISECTOR_JOINT',
+                              'V93_REDNOISE_VETTING', 'V93_TOI_RESONANCE_T0', 'V93_FULL_T14_DEPTH',
+                              'V93_ZOE_2VS1', 'V93_DIFF_IMAGE_CENTROID', 'V93_GAIA_SOFT_FLAGS',
+                              'V93_DIFF_GAUSS_CENTROID', 'V93_MODEL_SHIFT', 'V93_LOTO_DOMINANCE',
+                              'V93_SWEET_P2', 'V93_CORE_VS_HALO', 'V93_SINGLE_SECTOR_GREY_REVIEW'})
+# A(b) (V93_SINGLE_SECTOR_GREY_REVIEW, off by default): a single-sector-only CANDIDATE with 6.5 <= SDE < 7.5 ends
+# REVIEW_SINGLE_SECTOR_GREY_ZONE. The 6.5 floor is the existing archival gate (below it the peak is rejected).
+# Multi-sector joint hosts keep the calibrated V93_MULTISECTOR_SDE_THRESHOLD and are never touched by this switch.
+SINGLE_SECTOR_GREY_LOW, SINGLE_SECTOR_GREY_HIGH = 6.5, 7.5
+
+
+def single_sector_grey_zone(sde: float, archival_status: str) -> bool:
+    """True for a single-sector-only archival pass whose SDE lies in the A(b) grey zone [6.5, 7.5)."""
+    return (archival_status == 'Single-Sector_Only' and np.isfinite(sde)
+            and SINGLE_SECTOR_GREY_LOW <= float(sde) < SINGLE_SECTOR_GREY_HIGH)
+
+
+V93_GAIA_CACHE_PATH = os.environ.get("ALDEBARAN_V93_GAIA_CACHE") or None
+V93_GAIA_CACHE_SHA256 = os.environ.get("ALDEBARAN_V93_GAIA_CACHE_SHA256") or None
+V93_SINGLE_SDE_THRESHOLD = None  # optional override for single-sector SDE gate; defaults to 6.0 when unset
+V93_MULTISECTOR_SDE_THRESHOLD = None  # no default: V93_MULTISECTOR_JOINT fails closed until the S5 calibration sets it
+V93_JOINT_MAX_SECTORS, V93_JOINT_MAX_SPAN_DAYS = 10, 400.0
+RC2_SWITCH_NAMES = frozenset({'A2', 'ARCHIVAL_COVERAGE', 'V_SHAPE_FLAG', 'DEPTH_UPPER', 'DEPTH_FULL_T14'}) | V93_SWITCH_NAMES
+# Locked v0.9.3 Cell A production profile (matches agent_exchange/v93_p2/runs8_10/run08_cell_a/config_cell_a.json)
+V93_CELL_A_SWITCHES = frozenset({
+    'A2', 'ARCHIVAL_COVERAGE', 'DEPTH_UPPER', 'V_SHAPE_FLAG',
+    'V93_PREPROCESS', 'V93_BIWEIGHT', 'V93_SEARCH_GRID', 'V93_SCALE_SDE',
+    'V93_ENGINE_BLS', 'V93_MULTISECTOR_JOINT', 'V93_REDNOISE_VETTING',
+    'V93_TOI_RESONANCE_T0', 'V93_FULL_T14_DEPTH', 'V93_ZOE_2VS1',
+    'V93_DIFF_IMAGE_CENTROID', 'V93_GAIA_SOFT_FLAGS', 'V93_MODEL_SHIFT',
+    'V93_LOTO_DOMINANCE',
+})
+V93_CELL_A_MULTISECTOR_SDE = 8.5
 # v9.2 RC2 release defaults: the combination selected in ARGON_DECISIONS item 50.4 (calibrated on S5, item 51.3).
 RC2_SWITCHES = frozenset({'A2', 'ARCHIVAL_COVERAGE', 'V_SHAPE_FLAG', 'DEPTH_UPPER'})
 RC2_RECORD_ALL_GATES = False
+
+
+def _single_sde_threshold():
+    if V93_SINGLE_SDE_THRESHOLD is not None:
+        return float(V93_SINGLE_SDE_THRESHOLD)
+    env_val = os.environ.get('V93_SINGLE_SDE_THRESHOLD')
+    return float(env_val) if env_val is not None else None
+
+
+def _multisector_sde_threshold():
+    if V93_MULTISECTOR_SDE_THRESHOLD is not None:
+        return float(V93_MULTISECTOR_SDE_THRESHOLD)
+    env_val = os.environ.get('V93_MULTISECTOR_SDE_THRESHOLD')
+    return float(env_val) if env_val is not None else None
 
 
 def rc2_switches():
@@ -2488,7 +3272,49 @@ def rc2_switches():
     unknown = switches - RC2_SWITCH_NAMES
     if unknown:
         raise ValueError(f"Unknown RC2 switches: {sorted(unknown)}")
+    if len(switches & {'V93_ENGINE_BLS', 'V93_ENGINE_TLS', 'V93_ENGINE_TLS_MAD', 'V93_ENGINE_BLS_TLS'}) > 1:
+        raise ValueError("V93_ENGINE_BLS, V93_ENGINE_TLS, V93_ENGINE_TLS_MAD and V93_ENGINE_BLS_TLS are mutually exclusive")
+    if 'V93_MULTISECTOR_JOINT' in switches and _multisector_sde_threshold() is None:
+        raise ValueError("V93_MULTISECTOR_JOINT needs V93_MULTISECTOR_SDE_THRESHOLD (calibrated, no default)")
     return switches
+
+
+def apply_v93_cell_a_profile(
+    *,
+    gaia_cache_path: Optional[str] = None,
+    gaia_cache_sha256: Optional[str] = None,
+    record_all_gates: bool = True,
+) -> dict:
+    """Activate the locked 18-switch v0.9.3 Cell A production profile + Sector 108 hold (P1-02, R3-03)."""
+    global RC2_SWITCHES, RC2_RECORD_ALL_GATES, V93_MULTISECTOR_SDE_THRESHOLD, PROTECTED_SECTORS
+    global V93_GAIA_CACHE_PATH, V93_GAIA_CACHE_SHA256
+    RC2_SWITCHES = frozenset(V93_CELL_A_SWITCHES)
+    RC2_RECORD_ALL_GATES = bool(record_all_gates)
+    V93_MULTISECTOR_SDE_THRESHOLD = float(V93_CELL_A_MULTISECTOR_SDE)
+    PROTECTED_SECTORS = frozenset(PROTECTED_SECTORS) | frozenset({108})
+    if gaia_cache_path is not None:
+        V93_GAIA_CACHE_PATH = str(gaia_cache_path)
+    if gaia_cache_sha256 is not None:
+        V93_GAIA_CACHE_SHA256 = str(gaia_cache_sha256)
+    sw = rc2_switches()
+    return {
+        "rc2_switches": sorted(sw),
+        "v93_multisector_sde_threshold": float(V93_MULTISECTOR_SDE_THRESHOLD),
+        "v93_single_sde_threshold": _single_sde_threshold(),
+        "rc2_record_all_gates": bool(RC2_RECORD_ALL_GATES),
+        "protected_sectors": sorted(PROTECTED_SECTORS),
+        "v93_gaia_cache_path": V93_GAIA_CACHE_PATH,
+        "v93_gaia_cache_sha256": V93_GAIA_CACHE_SHA256,
+    }
+
+
+# P1-02: honor ALDEBARAN_V93_PROFILE=1 at import time so CLI/PBS launchers actually run Cell A.
+if os.environ.get("ALDEBARAN_V93_PROFILE", "").strip().lower() in ("1", "true", "yes"):
+    apply_v93_cell_a_profile(
+        gaia_cache_path=V93_GAIA_CACHE_PATH,
+        gaia_cache_sha256=V93_GAIA_CACHE_SHA256,
+        record_all_gates=True,
+    )
 
 
 def _archival_fallback_diag(sde_curr, products_failed, fallback_reason, failure_state=None, n_sectors=0,
@@ -2537,25 +3363,100 @@ class _ArchivalProductError(Exception):
         self.stage = stage
 
 
+ARCHIVAL_EXPTIME_S, ARCHIVAL_EXPTIME_TOL_S = 120.0, 5.0
+
+
+def _archival_value(value, seconds=False):
+    """One concrete str or float from a product or light-curve field, or None when absent or not concrete
+    (unconfigured test doubles fall through to None). One-element lists and arrays are unwrapped."""
+    if seconds and isinstance(value, np.ndarray) and getattr(value, "unit", None) is not None:
+        value = value.to("s").value
+    if isinstance(value, (list, tuple, np.ndarray)):
+        value = np.ravel(np.asarray(value, dtype=object))
+        if value.size != 1:
+            return None
+        value = value[0]
+    if isinstance(value, bytes):
+        value = value.decode("ascii", "replace")
+    if isinstance(value, str):
+        return None if seconds else value.strip()
+    if seconds and isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
+        return float(value)
+    return None
+
+
+def _validate_archival_spoc_120s(product, lc_obj=None):
+    """V93-W0-1 engineering guard: an archival product is a 120 s SPOC light curve. Raises ValueError on a concrete
+    author other than SPOC or a concrete cadence outside 120 +- 5 s (exptime, t_exptime, TIMEDEL). Absent values are
+    not judged; the archival query itself already asks MAST for author SPOC and exptime 120."""
+    meta = getattr(lc_obj, "meta", None) if lc_obj is not None else None
+    meta = meta if isinstance(meta, dict) else {}
+    authors = [_archival_value(getattr(product, "author", None)), _archival_value(meta.get("AUTHOR"))]
+    exptimes = [_archival_value(getattr(product, "exptime", None), seconds=True),
+                _archival_value(getattr(product, "t_exptime", None), seconds=True)]
+    timedel = _archival_value(meta.get("TIMEDEL"), seconds=True)
+    exptimes.append(None if timedel is None else timedel * 86400.0)
+    for author in authors:
+        if author is not None and author.upper() != "SPOC":
+            raise ValueError(f"ARCHIVAL_NON_SPOC_PRODUCT: author {author!r}")
+    for exptime in exptimes:
+        if exptime is not None and not abs(exptime - ARCHIVAL_EXPTIME_S) <= ARCHIVAL_EXPTIME_TOL_S:
+            raise ValueError(f"ARCHIVAL_NON_120S_EXPTIME: {exptime:.3f} s")
+
+
+def _validate_crowdsap_value(meta, min_crowdsap: float = 0.70) -> tuple:
+    """R2-11: Unified CROWDSAP policy for both _joint_extend and _prepare_archival_product.
+
+    Returns (ok, numeric_value_or_None, reason).
+    - Missing / None CROWDSAP metadata is treated consistently as absent (ok=True, None, 'ABSENT').
+    - Explicit booleans, non-numeric strings, non-finite values, < min_crowdsap, or > 1.0 are rejected.
+    """
+    if not isinstance(meta, dict) or "CROWDSAP" not in meta or meta.get("CROWDSAP") is None:
+        return True, None, "ABSENT"
+    raw = meta.get("CROWDSAP")
+    if isinstance(raw, (bool, np.bool_)):
+        return False, None, f"INVALID_BOOL:{raw!r}"
+    try:
+        val = float(raw)
+    except Exception:
+        return False, None, f"NON_NUMERIC:{raw!r}"
+    if (not np.isfinite(val)) or val < float(min_crowdsap) or val > 1.0:
+        return False, (val if np.isfinite(val) else None), f"OUT_OF_RANGE:{val!r}"
+    return True, val, "OK"
+
+
 def _prepare_archival_product(product, tic_id, known_transits):
     """Download, extract, clip and detrend one archival product (C7 stage of verify_multi_epoch). Returns the time,
     raw flux, normalized error and normalized flux, without the known-transit cadences. Raises _ArchivalProductError
-    with the failed stage (DOWNLOAD, EXTRACTION, CLIPPING or DETRENDING)."""
-    stage = "DOWNLOAD"
+    with the failed stage (PRODUCT_CONTRACT, DOWNLOAD, EXTRACTION, CLIPPING or DETRENDING)."""
+    stage = "PRODUCT_CONTRACT"
     try:
-        lc_p = safe_download(product, tic_id, download_all=False)
+        _validate_archival_spoc_120s(product)
+        stage = "DOWNLOAD"
+        lc_p = safe_download(product, tic_id, download_all=False,
+                             **({'quality_bitmask': v93_pre.QUALITY_DEFAULT_BITMASK} if 'V93_PREPROCESS' in rc2_switches() else {}))
         if lc_p is None:
             raise ValueError("safe_download returned None")
+        stage = "PRODUCT_CONTRACT"
+        _validate_archival_spoc_120s(product, lc_p)
+        _c_ok, _c_val, _c_reason = _validate_crowdsap_value(getattr(lc_p, "meta", None), min_crowdsap=0.70)
+        if not _c_ok:
+            raise ValueError(f"ARCHIVAL_INVALID_OR_LOW_CROWDSAP: {_c_reason}")
 
         stage = "EXTRACTION"
-        tp, fp, ferrp, _, _, _ = extract_and_stitch_arrays([lc_p], edge_trim_days=0.10)
+        _sw = rc2_switches()
+        tp, fp, ferrp, _, _, _ = extract_and_stitch_arrays([lc_p], edge_trim_days=0.10,
+                                                           **({'v93_preprocess': True} if 'V93_PREPROCESS' in _sw else {}))
         if tp is None or len(tp) == 0:
             raise ValueError("Extracted arrays empty or None")
         if np.any(~np.isfinite(tp)) or np.any(~np.isfinite(fp)) or np.any(~np.isfinite(ferrp)):
             raise ValueError("Extracted arrays contain non-finite values")
 
         stage = "CLIPPING"
-        tp_c, fp_c, ferrp_c = clip_upper_outliers(tp, fp, ferrp)
+        if 'V93_PREPROCESS' in _sw:
+            tp_c, fp_c, ferrp_c = tp, fp, ferrp  # flares are clipped on the detrended residuals below
+        else:
+            tp_c, fp_c, ferrp_c = clip_upper_outliers(tp, fp, ferrp)
         if tp_c is None or len(tp_c) == 0:
             raise ValueError("Empty arrays after outlier clipping")
 
@@ -2569,11 +3470,11 @@ def _prepare_archival_product(product, tic_id, known_transits):
                 fp_for_trend[in_known_arch] = np.interp(
                     tp_c[in_known_arch], tp_c[~in_known_arch], fp_c[~in_known_arch]
                 )
-                tr_init = piecewise_savgol_detrend(tp_c, fp_for_trend, mask=None, max_win=601)
+                tr_init = _detrend(tp_c, fp_for_trend, None, _sw)
             else:
-                tr_init = piecewise_savgol_detrend(tp_c, fp_c, mask=None, max_win=601)
+                tr_init = _detrend(tp_c, fp_c, None, _sw)
         else:
-            tr_init = piecewise_savgol_detrend(tp_c, fp_c, mask=None, max_win=601)
+            tr_init = _detrend(tp_c, fp_c, None, _sw)
         if tr_init is None or len(tr_init) != len(tp_c):
             raise ValueError("Detrending returned invalid trend")
         if np.any(~np.isfinite(tr_init)) or np.any(tr_init <= 0):
@@ -2581,6 +3482,10 @@ def _prepare_archival_product(product, tic_id, known_transits):
 
         norm_f = fp_c / tr_init
         norm_ferr = ferrp_c / tr_init
+        if 'V93_PREPROCESS' in _sw:
+            _k = v93_pre.flare_keep(norm_f)
+            tp_c, fp_c, ferrp_c, norm_f, norm_ferr = tp_c[_k], fp_c[_k], ferrp_c[_k], norm_f[_k], norm_ferr[_k]
+            in_known_arch = in_known_arch[_k] if in_known_arch is not None else None
         if np.any(~np.isfinite(norm_f)) or np.any(~np.isfinite(norm_ferr)):
             raise ValueError("Normalized flux or error contains non-finite values")
 
@@ -2590,6 +3495,19 @@ def _prepare_archival_product(product, tic_id, known_transits):
         return tp_c, fp_c, norm_ferr, norm_f
     except Exception as exc:
         raise _ArchivalProductError(stage) from exc
+
+
+JOINT_MIN_IN_TRANSIT_CADENCES = 3     # item 57.3(c): finite in-transit cadences a stitched sector needs to count as support
+JOINT_MIN_SUPPORT_SECTORS = 2
+
+
+def _joint_support_sectors(t, flat_f, sector_id, best_p, best_t0, best_dur):
+    """Item 57.3(c): the stitched sectors with at least 3 finite in-transit (|phase| < 0.45 T14) cadences of the
+    discovery light curve at the candidate ephemeris. sector_id is aligned with t (host.sector_id_bls)."""
+    phase = fold_phase_centered(np.asarray(t, float), best_t0, best_p, in_days=True)
+    hit = (np.abs(phase) < 0.45 * best_dur) & np.isfinite(flat_f)
+    sec = np.asarray(sector_id)
+    return sorted(int(s) for s in np.unique(sec[hit]) if int(np.sum(hit & (sec == s))) >= JOINT_MIN_IN_TRANSIT_CADENCES)
 
 
 def verify_multi_epoch(
@@ -2604,6 +3522,9 @@ def verify_multi_epoch(
     depth_ppm_curr: float,
     sde_curr: float,
     known_transits: Optional[list] = None,
+    exclude_sectors: frozenset = frozenset(),
+    sector_id=None,
+    _joint_checked: bool = False,
 ) -> tuple:
     """Archival multi-epoch gate (Cp). Returns (ok, status, diagnostics).
 
@@ -2621,6 +3542,12 @@ def verify_multi_epoch(
     sectors_used = []
     products_failed = []
 
+    # Item 63.6 (Q59.6): compute local stitched support before Stage 0 so Stage-0 query failure and unreadable-sector
+    # failure also preserve joint_supported_sectors in diagnostics without altering offline behavior.
+    _supp = None
+    if len(exclude_sectors) >= 2 and sector_id is not None:
+        _supp = _joint_support_sectors(t_curr, flat_f_curr, sector_id, best_p, best_t0, best_dur)
+
     # Stage 0: Archival search query
     try:
         all_search = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="SPOC", exptime=120)
@@ -2634,6 +3561,8 @@ def verify_multi_epoch(
         })
         diag_info = _archival_fallback_diag(sde_curr, products_failed, f"ARCHIVAL_QUERY_FAILED: {type(exc).__name__}",
                                             "INCOMPLETE_ARCHIVAL_UNAVAILABLE")
+        if _supp is not None:
+            diag_info["joint_supported_sectors"] = list(_supp)
         # Item 31.6: a failed query confirms nothing, so the single-sector rule does not apply at any SDE.
         return None, f"archival query failed ({type(exc).__name__})", diag_info
 
@@ -2652,9 +3581,53 @@ def verify_multi_epoch(
                 "stage": "SECTOR_PARSE",
                 "reason": f"{type(exc).__name__}: {str(exc)}"[:150]
             })
-        if sec_num != current_sector and sec_num > 0:
+        if sec_num != current_sector and sec_num > 0 and sec_num not in exclude_sectors and sec_num not in PROTECTED_SECTORS:
             prior_indices.append(i)
             prior_sec_nums.append(sec_num)
+
+    # Item 57.3(c), item 60 (Q56.1), and item 63.6 (Q59.6): with sector ids the joint set is no longer confirmed by
+    # construction. External prior_indices are an active falsification gate, so any external failure (ok_x is None)
+    # stays INCOMPLETE_ARCHIVAL_UNAVAILABLE at all len(_supp) while preserving joint_supported_sectors in diag_x.
+    if _supp is not None and len(prior_indices) > 0 and not _joint_checked:
+        ok_x, st_x, diag_x = verify_multi_epoch(
+            tic_id, current_sector, t_curr, flat_f_curr, flat_ferr_curr, best_p, best_t0, best_dur, depth_ppm_curr,
+            sde_curr, known_transits=known_transits, exclude_sectors=exclude_sectors, sector_id=sector_id, _joint_checked=True)
+        _ext = bool(ok_x) and str(st_x).startswith("Confirmed_in_Sectors_")
+        # A borderline single-sector verdict of the external run (P3-4) is not an archival reject: the combined support decides.
+        _borderline = ok_x is False and str(st_x).startswith("Single-sector only and borderline SDE")
+        if ((ok_x is False and not _borderline)
+                or (ok_x is None)
+                or (ok_x and not _ext and not str(st_x).startswith("Single-Sector_Only"))):
+            if ok_x is None and isinstance(diag_x, dict):
+                diag_x = dict(diag_x, joint_supported_sectors=list(_supp))
+            return ok_x, st_x, diag_x                        # an external REJECT_ARCHIVAL (M4(d)), unavailable evidence or REVIEW hold stands
+        _ext_secs = {int(x) for x in st_x[len("Confirmed_in_Sectors_"):].split(",") if x} if _ext else set()
+        _all = sorted(set(_supp) | _ext_secs)
+        # P2C2A-ORCH-P2-1: the external archival evidence (archival_snr, refined ephemeris, products, secondary reason) is kept
+        _base = dict(diag_x) if isinstance(diag_x, dict) else _archival_fallback_diag(sde_curr, products_failed, "MULTISECTOR_JOINT_SEARCH")
+        if len(_all) >= JOINT_MIN_SUPPORT_SECTORS:
+            _own = [s for s in _all if s != int(current_sector)] or _all[1:]
+            _str = ",".join(str(x) for x in _own)
+            return True, f"Confirmed_in_Sectors_{_str}", dict(
+                _base, n_archival_sectors=len(_own), archival_sectors_str=_str, joint_supported_sectors=list(_supp))
+        return True, "REVIEW_JOINT_SINGLE_SECTOR_SUPPORT", dict(
+            _base, ephemeris_fallback_reason="JOINT_SINGLE_SECTOR_SUPPORT_ONLY", joint_supported_sectors=list(_supp))
+    if _supp is not None and not prior_indices and not products_failed:
+        if len(_supp) >= JOINT_MIN_SUPPORT_SECTORS:
+            _own = [s for s in _supp if s != int(current_sector)]
+            _str = ",".join(str(x) for x in _own)
+            return True, f"Confirmed_in_Sectors_{_str}", dict(_archival_fallback_diag(
+                sde_curr, products_failed, "MULTISECTOR_JOINT_SEARCH", n_sectors=len(_own), sectors_str=_str,
+                sectors=(_own, _own, _own)), joint_supported_sectors=list(_supp))
+        return True, "REVIEW_JOINT_SINGLE_SECTOR_SUPPORT", dict(_archival_fallback_diag(
+            sde_curr, products_failed, "JOINT_SINGLE_SECTOR_SUPPORT_ONLY"), joint_supported_sectors=list(_supp))
+    if _supp is None and len(exclude_sectors) >= 2:
+        _joint_prior = sorted(int(s) for s in exclude_sectors if int(s) != int(current_sector))
+        _joint_str = ",".join(str(s) for s in _joint_prior)
+        _diag_joint = _archival_fallback_diag(sde_curr, products_failed, "MULTISECTOR_JOINT_SEARCH",
+                                              n_sectors=len(_joint_prior), sectors_str=_joint_str,
+                                              sectors=(_joint_prior, _joint_prior, _joint_prior))
+        return True, f"Confirmed_in_Sectors_{_joint_str}", _diag_joint
 
     if len(prior_indices) == 0:
         if products_failed:
@@ -2662,6 +3635,8 @@ def verify_multi_epoch(
             # is not confirmed and the single-sector rule does not apply.
             diag_no_prior = _archival_fallback_diag(sde_curr, products_failed, "ARCHIVAL_SECTOR_UNCONFIRMED",
                                                     "INCOMPLETE_ARCHIVAL_UNAVAILABLE")
+            if _supp is not None:
+                diag_no_prior["joint_supported_sectors"] = list(_supp)
             return (None, f"no archival sector confirmed; {len(products_failed)} "
                           f"product(s) with an unreadable sector", diag_no_prior)
         diag_no_prior = _archival_fallback_diag(sde_curr, products_failed, "SINGLE_SECTOR_ONLY_NO_PRIOR")
@@ -2669,7 +3644,12 @@ def verify_multi_epoch(
             return False, f"Single-sector only and borderline SDE ({sde_curr:.1f} < 6.5)", diag_no_prior
         return True, "Single-Sector_Only", diag_no_prior
 
-    chosen_idx = prior_indices[-3:]
+    if 'V93_MULTISECTOR_JOINT' in rc2_switches():
+        # SCI-66: the 3-sector cap is lifted; up to 12 sectors nearest the discovery sector (the joint set is excluded)
+        _near = sorted(range(len(prior_indices)), key=lambda j: (abs(prior_sec_nums[j] - current_sector), prior_sec_nums[j]))[:12]
+        chosen_idx = [prior_indices[j] for j in sorted(_near)]
+    else:
+        chosen_idx = prior_indices[-3:]
     chosen_secs = [prior_sec_nums[i] for i, idx in enumerate(prior_indices) if idx in chosen_idx]
 
     products_requested = [_get_stable_product_id(all_search[idx], sec, idx) for idx, sec in zip(chosen_idx, chosen_secs)]
@@ -2752,7 +3732,7 @@ def verify_multi_epoch(
             fallback_reas = "STRICT_PROJECTION_NEARBY_SECTOR"
         else:
             comb_stage = "REFINEMENT"
-            # Multi-year archival baseline: search strictly within Cramer-Rao 2-sigma corridor
+            # Multi-year archival baseline: search strictly within a Cramer-Rao 3.5-sigma corridor (p_hw = 3.5 * sigma_p)
             # with Sidak-Bonferroni trial penalty (eliminates circular overfitting of noise dips)
             p_hw = 3.5 * sigma_p
             p_min = max(0.5, best_p - p_hw)
@@ -2764,7 +3744,9 @@ def verify_multi_epoch(
 
             n_grid_pts = int(np.clip(n_trials * 4, 60, 4000))
             fine_periods = np.linspace(p_min, p_max, n_grid_pts)
-            fine_durs = np.array([max(0.03, best_dur * 0.90), best_dur, min(0.22, best_dur * 1.10)])
+            # Audit #12 + P3-01: strictly bounded unique monotonic duration grid within [0.03, 0.35] d
+            _b_clamped = float(np.clip(best_dur, 0.03, 0.35))
+            fine_durs = np.unique(np.clip(np.array([_b_clamped * 0.90, _b_clamped, _b_clamped * 1.10]), 0.03, 0.35))
 
             # VETTING-REPLAY-02 item 18 (P3): drift-based grid, two stages above 4000 points.
             _vr_ref = vr_refine_p3(t_comb, f_comb, ferr_comb, p_min, p_max, n_trials, fine_durs,
@@ -2802,7 +3784,7 @@ def verify_multi_epoch(
 
         phase_prior = fold_phase_centered(t_prior, eff_t0, eff_p, in_days=True)
         tr_mask_prior = np.abs(phase_prior) < (0.6 * best_dur)
-        trend_prior_ref = piecewise_savgol_detrend(t_prior, f_prior_raw, mask=tr_mask_prior, max_win=601)
+        trend_prior_ref = _detrend(t_prior, f_prior_raw, tr_mask_prior, rc2_switches(), duration=best_dur)
         f_prior = f_prior_raw / trend_prior_ref
 
         comb_stage = "EVALUATION"
@@ -2853,6 +3835,11 @@ def verify_multi_epoch(
             base_diag['n_archival_in_transit'] = int(np.sum(in_tr_p))
         if np.sum(in_tr_p) < 5:
             if 'ARCHIVAL_COVERAGE' in rc2_switches():
+                # V93-W0-1: only used 120 s SPOC products can make this host Single-Sector_Only.
+                comb_stage = "PRODUCT_CONTRACT"
+                for idx, sec_num in zip(chosen_idx, chosen_secs):
+                    if _get_stable_product_id(all_search[idx], sec_num, idx) in products_used:
+                        _validate_archival_spoc_120s(all_search[idx])
                 # Item 49.4: no phase coverage supplies no archival secondary evidence.
                 base_diag.update(n_archival_sectors=0, archival_sectors_str='None', vr={},
                     ephemeris_source='DISCOVERY_SINGLE_SECTOR', ephemeris_status='FALLBACK_DISCOVERY',
@@ -2867,6 +3854,12 @@ def verify_multi_epoch(
         base_p = float(np.nanmedian(f_prior[out_tr_p]))
         depth_prior_ppm = float((base_p - np.nanmean(f_prior[in_tr_p])) * 1e6)
         err_prior_ppm = float(np.nanstd(f_prior[out_tr_p]) / np.sqrt(np.sum(in_tr_p)) * 1e6)
+        if 'V93_REDNOISE_VETTING' in rc2_switches():
+            noise = v93_vet.block_noise(t_prior, f_prior, out_tr_p, best_dur, phase=phase_prior,
+                orbit_num=compute_orbit_number(t_prior, eff_t0, eff_p), period=eff_p, baseline=base_p)
+            n_events = len(np.unique(compute_orbit_number(t_prior[in_tr_p], eff_t0, eff_p)))
+            err_prior_ppm = v93_vet.mean_error_ppm(err_prior_ppm, noise, n_events)
+            base_diag['v93_block_noise'] = noise
         archival_snr = depth_prior_ppm / max(err_prior_ppm, 1.0)
         base_diag["archival_snr"] = archival_snr
 
@@ -2900,12 +3893,17 @@ def verify_multi_epoch(
 
         # Multi-sector secondary eclipse check on combined baseline
         _sec = {}
+        # Item 62 (Q58.2): under V93_REDNOISE_VETTING the secondary sees the transit-masked archival detrend and the
+        # leave-one-epoch-out rule; otherwise the call and its flux are the previous ones.
+        _loo = 'V93_REDNOISE_VETTING' in rc2_switches()
+        f_comb_sec = np.concatenate([f_prior, flat_f_curr])[sort_c] if _loo else f_comb
         is_sec_eb, sec_snr, sec_depth_ppm, sec_phi, _zc = _scan_full_orbit_secondary_eclipse_cp(
-            t_comb, f_comb, eff_p, eff_t0, best_dur, depth_prior_ppm, details=_sec
+            t_comb, f_comb_sec, eff_p, eff_t0, best_dur, depth_prior_ppm, details=_sec,
+            **({'archival_loo': True} if _loo else {})
         )
         # Item 31.4 (SCI-74), diagnostic only: the decision above is unchanged.
         vr_diag["sci74"] = sci74_secondary_stability(
-            t_comb, f_comb, eff_p, eff_t0, best_dur, depth_prior_ppm, _sec,
+            t_comb, f_comb_sec, eff_p, eff_t0, best_dur, depth_prior_ppm, _sec,
             vr_diag.get("p3_grid_step_d"), sigma_p, best_p, grid_source=_p3_grid_source,
             # Items 36.1 and 42: sigma_P,ref only for a refined ephemeris, at the refined (P, T0, duration).
             sigma_p_ref_info=(sigma_p_ref_combined(t_comb, f_comb, ferr_comb, eff_p, eff_t0, _vr_ref.get('duration'))
@@ -2915,9 +3913,16 @@ def verify_multi_epoch(
             return (False, f"Multi-sector secondary eclipse in sectors {used_secs_str} at phase {sec_phi:.2f} ({sec_depth_ppm:.0f}ppm, {sec_snr:.1f}sigma) -> {'Circular EB' if abs(sec_phi - 0.50) <= 0.04 else 'Eccentric EB'}, z_crit={_zc:.2f}", base_diag)
         if _sec.get('not_evaluated_reason'):
             vr_diag["secondary_not_evaluated_reason"] = _sec['not_evaluated_reason']  # SCI-04, record only
-        if _sec.get('circ_snr') is not None and 3.1 < _sec['circ_snr'] < _sec['z_crit_circ'] and _sec['circ_depth'] > 100.0 \
-                and _sec['circ_depth'] >= 0.10 * depth_prior_ppm:
-            return (True, f"REVIEW_ARCHIVAL_MARGINAL_SECONDARY: circular {_sec['circ_snr']:.2f}sigma, "
+        if _loo and _sec.get('single_epoch_unconfirmed'):
+            return (True, "REVIEW_ARCHIVAL_SINGLE_EPOCH_SECONDARY", base_diag)
+        if _loo:
+            _marg_snr = _sec.get('circ_marg_snr') if _sec.get('circ_marg_ok') else None
+        else:
+            _marg_snr = _sec['circ_snr'] if (_sec.get('circ_snr') is not None and 3.1 < _sec['circ_snr'] < _sec['z_crit_circ']
+                                             and _sec['circ_depth'] > 100.0
+                                             and _sec['circ_depth'] >= 0.10 * depth_prior_ppm) else None
+        if _marg_snr is not None:
+            return (True, f"REVIEW_ARCHIVAL_MARGINAL_SECONDARY: circular {_marg_snr:.2f}sigma, "
                           f"3.1 < z < z_crit_circ={_sec['z_crit_circ']:.2f}", base_diag)
 
         win_phase = min(0.15 * eff_p, 3.0 * best_dur)
@@ -3135,14 +4140,28 @@ class _HostScan:
         self.rc2_trace = None
         self.rc2_traces = []
         self.deferred_rejection = None
+        self.deferred_host_end = None
         # S3.3 all-ranks journal: port of the accepted Cp-AR arm (ALIAS-D1-D3 item 27.4, no D1). One record per
         # selected rank, written when the rank leaves the loop; a closing host_end record lists evaluated and
         # unevaluated ranks.
         self.ar_journal = []
         self.ar_first_candidate = None
+        self.ar_candidates = []
         self.star_info_cache = None
         self.first_reject_code = "EMPTY_LOW_SDE"
+        self.joint_sectors = frozenset()  # V93_MULTISECTOR_JOINT: the sectors stitched into the discovery light curve
+        self.sector_id_bls = None  # V93_MULTISECTOR_JOINT: sector of every cadence of t_bls (item 57.3(c))
+        _single_thr = _single_sde_threshold()
+        self.sde_min = float(_single_thr) if _single_thr is not None else 6.0  # the SDE gate; V93_MULTISECTOR_JOINT overrides for >=2 sectors
         self.first_reject_msg = "Empty"
+        self.degradations = []  # AUD-12: every silent fallback that changed the inputs of this host's search
+
+    def note_degradation(self, code, **detail):
+        """AUD-12: record a fallback that degraded the search inputs (joint -> single sector, TIC -> solar star).
+        Recorded once per (code, detail); it never changes a status, it makes the degradation visible."""
+        rec = dict(code=code, **{k: (v if isinstance(v, (int, float, bool, type(None))) else str(v)[:200]) for k, v in detail.items()})
+        if rec not in self.degradations:
+            self.degradations.append(rec)
 
     def trace_gate(self, name, status, **metrics):
         if self.rc2_trace is not None:
@@ -3162,6 +4181,8 @@ class _HostScan:
     def defer_rejection(self, exit_code):
         if not RC2_RECORD_ALL_GATES:
             return False
+        if self.deferred_host_end is not None:
+            return True
         if self.deferred_rejection is None:
             import copy
             self.deferred_rejection = (exit_code, self.first_reject_code, self.first_reject_msg, copy.deepcopy(self.peak_evidence))
@@ -3186,33 +4207,46 @@ class _HostScan:
         return True
 
     def downstream_unavailable(self, peak):
-        """A host-terminal gate after a deferred rejection: the trace marks it, the deferred rejection stands and only
-        this peak ends (True). Without a deferred rejection, False: the gate ends the host."""
+        """A host-terminal gate after a deferred rejection: in all-gate trace mode keep evaluating downstream
+        gates and restore the deferred rejection at _peak_disposition; otherwise legacy fallback."""
         if self.deferred_rejection is None:
             return False
         self.trace_gate('DOWNSTREAM_UNAVAILABLE', 'NOT_EVALUATED', reason='Host/input terminal after earlier peak rejection')
+        if RC2_RECORD_ALL_GATES:
+            return False
         self.restore_rejection(peak)
         return True
 
-    def end_host(self, peak, status, msg):
-        """A host-level gate: the peak's journal record, then the host's final result."""
+    def end_host(self, peak, status, msg, *, final=False):
+        """A host-level gate: defer under RC2_RECORD_ALL_GATES until downstream gates finish, else exit immediately."""
+        if RC2_RECORD_ALL_GATES and not final:
+            import copy
+            if self.deferred_rejection is None and self.deferred_host_end is None:
+                self.deferred_host_end = (status, msg, copy.deepcopy(self.peak_evidence))
+            if status in ('REJECT_EVOLVED_STAR', 'REJECT_RUWE') and self.star_info_cache is not None:
+                _trace_remaining_stellar_gates(self, peak, status)
+            return None
         self.ar_rank_exit(peak.rank, peak.best_p, peak.sde, status, 'return', self.peak_evidence)  # S3.3 all-ranks journal
         return self.make_res(self.tic_id, status, msg, None)
 
     def ar_rank_exit(self, rank, period, sde_value, exit_code, stop, evidence):
         if self.rc2_trace is not None:
             names = {g['gate'] for g in self.rc2_trace['gates']}
-            for name in ('SDE', 'DUTY_CYCLE', 'KNOWN_PLANET_HARMONIC', 'POINTS', 'DEPTH', 'MORPHOLOGY',
-                         'V_SHAPE', 'MULTIPLICITY', 'ODD_EVEN', 'TRANSIT_CONSISTENCY', 'SECONDARY',
-                         'CENTROID', 'STELLAR_INPUT', 'EVOLVED_STAR', 'RUWE', 'RADIUS',
-                         'KEPLER_DURATION_LONG', 'KEPLER_DURATION_SHORT', 'TPF', 'ARCHIVAL'):
+            for name in ('SDE', 'DUTY_CYCLE', 'KNOWN_PLANET_HARMONIC', 'POINTS', 'ORBIT_GAP_ARTIFACT_DIAG',
+                         'DEPTH', 'REDNOISE_MORPHOLOGY', 'MORPHOLOGY', 'V_SHAPE', 'MULTIPLICITY',
+                         'ZOE_2VS1_DIAGNOSTIC', 'ODD_EVEN', 'TRANSIT_CONSISTENCY', 'LOTO_DOMINANCE',
+                         'SECONDARY', 'MODEL_SHIFT', 'SWEET_P2', 'CENTROID', 'GAIA_SOFT_DIAGNOSTIC',
+                         'STELLAR_INPUT', 'EVOLVED_STAR', 'RUWE', 'RADIUS', 'KEPLER_DURATION_LONG',
+                         'KEPLER_DURATION_SHORT', 'VR_TPF_DECIDE', 'DIFF_IMAGE_CENTROID', 'CORE_VS_HALO',
+                         'TPF', 'ARCHIVAL'):
                 if name not in names:
                     self.trace_gate(name, 'NOT_EVALUATED', reason='Not reached or not applicable; see terminal and coverage metrics')
             self.rc2_trace.update(exit_code=exit_code, stop=stop, evidence=_evidence_safe(evidence))
             self.rc2_traces.append(dict(self.rc2_trace, peak_rank=rank))
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
-            with open(os.path.join(OUTPUT_DIR, 'rc2_all_gates.jsonl'), 'a', encoding='utf-8') as handle:
-                handle.write(json.dumps(_evidence_safe(self.rc2_trace), allow_nan=False) + '\n')
+            _locked_append_text(
+                os.path.join(OUTPUT_DIR, 'rc2_all_gates.jsonl'),
+                json.dumps(_evidence_safe(self.rc2_trace), allow_nan=False) + '\n',
+            )
         rec = dict(record='rank', tic_id=str(self.tic_id), run_id=self.run_id, rank=int(rank), period_days=float(period),
                    sde=float(sde_value) if np.isfinite(float(sde_value)) else None, stop=stop, exit_code=exit_code)
         if evidence is None:
@@ -3223,11 +4257,12 @@ class _HostScan:
                        linked_candidate_rank=evidence.get('linked_candidate_rank'),
                        linked_rejected_rank=evidence.get('linked_rejected_rank'))
         self.ar_journal.append(rec)
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        with open(os.path.join(OUTPUT_DIR, AR_JOURNAL_FILENAME), 'a', encoding='utf-8') as handle:
-            handle.write(json.dumps(_evidence_safe(rec), allow_nan=False) + '\n')
+        _locked_append_text(
+            os.path.join(OUTPUT_DIR, AR_JOURNAL_FILENAME),
+            json.dumps(_evidence_safe(rec), allow_nan=False) + '\n',
+        )
 
-    def make_res(self, t_id, status_val, msg_val, cand_val=None):
+    def make_res(self, t_id, status_val, msg_val, cand_val=None, extra_candidates=None):
         ledger = self.ledger
         if ledger is not None:
             try:
@@ -3247,12 +4282,14 @@ class _HostScan:
                 item['disposition'] = 'ERROR' if status_val == 'ERROR' else 'INCOMPLETE'
                 item['cause'] = status_val
         # Separate fail-closed evidence sink: REVIEW never enters candidate CSV.
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
         payload = dict(tic_id=str(t_id), run_id=self.run_id, attempt_id=self.attempt_id,
                        final_status=status_val, peaks=self.vetting_diagnostics)
-        with open(os.path.join(OUTPUT_DIR, 'experimental_v2_vetting.jsonl'), 'a', encoding='utf-8') as handle:
-            handle.write(json.dumps(_evidence_safe(payload), allow_nan=False) + '\n')
-            handle.flush()
+        if self.degradations:  # AUD-12: present only when a fallback happened, so nominal output is unchanged
+            payload['degradations'] = list(self.degradations)
+        _locked_append_text(
+            os.path.join(OUTPUT_DIR, 'experimental_v2_vetting.jsonl'),
+            json.dumps(_evidence_safe(payload), allow_nan=False) + '\n',
+        )
         rows = [dict(tic_id=str(t_id), run_id=self.run_id, attempt_id=self.attempt_id,
                      target_status=status_val, peak_rank=item['peak_rank'],
                      disposition=item['disposition'], cause=item['cause'],
@@ -3260,7 +4297,7 @@ class _HostScan:
                 for item in self.vetting_diagnostics]
         if rows:
             csv_path = os.path.join(OUTPUT_DIR, 'experimental_v2_vetting.csv')
-            pd.DataFrame(rows).to_csv(csv_path, mode='a', header=not os.path.exists(csv_path), index=False)
+            _locked_append_csv_rows(csv_path, rows)
         return AnalysisResult(
             t_id,
             status_val,
@@ -3268,23 +4305,29 @@ class _HostScan:
             cand_val,
             run_id=self.run_id,
             attempt_id=self.attempt_id,
-            archival_diagnostics=self.attempt_diagnostics
+            archival_diagnostics=self.attempt_diagnostics,
+            degradations=self.degradations,
+            extra_candidates=extra_candidates,
         )
 
     def close(self):
-        """The host status after the rank loop: the first CANDIDATE, else the review status, else the rank-1 rejection."""
+        """The host status after the rank loop: the first CANDIDATE (plus any independent multi-planet candidates),
+        else the review status, else the rank-1 rejection."""
         # S3.3 all-ranks journal: host_end closes it. A host without host_end ended by a host-level return or an
         # exception (an exception after a CANDIDATE ends ERROR, fail closed). The host status is the first CANDIDATE.
         _ar_seen = {x['rank'] for x in self.ar_journal}
-        with open(os.path.join(OUTPUT_DIR, AR_JOURNAL_FILENAME), 'a', encoding='utf-8') as handle:
-            handle.write(json.dumps(_evidence_safe(dict(
+        _locked_append_text(
+            os.path.join(OUTPUT_DIR, AR_JOURNAL_FILENAME),
+            json.dumps(_evidence_safe(dict(
                 record='host_end', tic_id=str(self.tic_id), run_id=self.run_id, selected_ranks=len(self.top_peak_indices),
                 evaluated_ranks=sorted(_ar_seen),
                 not_evaluated_ranks=[k for k in range(1, len(self.top_peak_indices) + 1) if k not in _ar_seen],
                 first_candidate_rank=next((x['rank'] for x in self.ar_journal if x['disposition'] == 'CANDIDATE'), None))),
-                allow_nan=False) + '\n')
+                allow_nan=False) + '\n',
+        )
         if self.ar_first_candidate is not None:
-            return self.make_res(self.tic_id, "CANDIDATE", *self.ar_first_candidate)
+            extras = [c for _, c in self.ar_candidates[1:]]
+            return self.make_res(self.tic_id, "CANDIDATE", *self.ar_first_candidate, extra_candidates=extras)
         if AUTO_PURGE_CACHE:
             purge_target_cache(self.tic_id)
         if self.review_peaks:
@@ -3313,8 +4356,74 @@ class _Peak:
 
 
 
+def _sector_of(row):
+    mission_val = row.mission[0] if isinstance(row.mission, (list, tuple, np.ndarray)) else row.mission
+    return int(str(mission_val).split()[-1])
+
+
+def _note_degradation(scan, code, **detail):
+    """AUD-12 helper: scans without note_degradation (test doubles) are ignored, a host scan records the fallback."""
+    note = getattr(scan, 'note_degradation', None)
+    if note is not None:
+        note(code, **detail)
+
+
+def _joint_extend(all_search, tic_id, sector, lc_collection, scan):
+    """V93_MULTISECTOR_JOINT: append the other 2-min SPOC sectors of the joint set (nearest by time, span capped) to the
+    discovery collection in place and set scan.joint_sectors and scan.sde_min. A host with no second usable sector stays
+    a single-sector host."""
+    rows = {}
+    for i, row in enumerate(all_search):
+        try:
+            rows.setdefault(_sector_of(row), i)
+        except Exception as exc:
+            _note_degradation(scan, 'JOINT_SECTOR_UNREADABLE', row_index=i, error=type(exc).__name__)
+            continue
+    chosen = v93_ms.select_joint_sectors(rows, sector, V93_JOINT_MAX_SECTORS, V93_JOINT_MAX_SPAN_DAYS)
+    used = [int(sector)]
+    for sec in chosen:
+        if sec == int(sector):
+            continue
+        if int(sec) in PROTECTED_SECTORS:
+            _note_degradation(scan, 'JOINT_SECTOR_SKIPPED_PROTECTED', sector=int(sec))
+            continue
+        product = all_search[rows[sec]]
+        try:
+            _validate_archival_spoc_120s(product)
+            lc_p = safe_download(product, tic_id, download_all=False,
+                                 **({'quality_bitmask': v93_pre.QUALITY_DEFAULT_BITMASK} if 'V93_PREPROCESS' in scan.switches else {}))
+            if lc_p is None:
+                _note_degradation(scan, 'JOINT_SECTOR_SKIPPED', sector=int(sec), reason='DOWNLOAD_RETURNED_NONE')
+                continue
+            _validate_archival_spoc_120s(product, lc_p)
+            # Audit #9 + P2-06 + R2-11: unified CROWDSAP validation before joint stitching
+            _c_ok, _c_val, _c_reason = _validate_crowdsap_value(getattr(lc_p, "meta", None), min_crowdsap=0.70)
+            if not _c_ok:
+                _note_degradation(
+                    scan, 'JOINT_SECTOR_SKIPPED_CROWDSAP',
+                    sector=int(sec),
+                    crowdsap=(round(_c_val, 4) if _c_val is not None else None),
+                    reason=_c_reason,
+                )
+                continue
+        except Exception as exc:
+            logger.warning("Joint sector %s of TIC %s skipped (%s)", sec, tic_id, exc)
+            _note_degradation(scan, 'JOINT_SECTOR_SKIPPED', sector=int(sec), reason=type(exc).__name__)
+            continue
+        lc_collection.append(lc_p)
+        used.append(sec)
+    if len(used) >= 2:
+        scan.joint_sectors = frozenset(used)
+        scan.sde_min = float(_multisector_sde_threshold())
+
+
 def _load_discovery_light_curve(host, sector):
     """Discovery-sector SPOC light curve and the CROWDSAP gate (Filter 0). Returns the host's result if it ends here."""
+    if int(sector) in PROTECTED_SECTORS:
+        raise ValueError(
+            f"PROTECTED_SECTOR_FORBIDDEN: discovery sector {int(sector)} is protected "
+            f"(PROTECTED_SECTORS={sorted(PROTECTED_SECTORS)})"
+        )
     ledger, tic_id = host.ledger, host.tic_id
     try:
         if ledger is not None:
@@ -3347,9 +4456,19 @@ def _load_discovery_light_curve(host, sector):
             record_suppressed_failure("ledger.record_spoc_search", _obs_exc)  # C1d
 
     last_sector = sector
-    lc_collection = [safe_download(search_res[0], tic_id, download_all=False)]
+    lc_collection = [safe_download(search_res[0], tic_id, download_all=False,
+                                  **({'quality_bitmask': v93_pre.QUALITY_DEFAULT_BITMASK} if 'V93_PREPROCESS' in host.switches else {}))]
 
-    t, f, ferr, dx, dy, crowdsap = extract_and_stitch_arrays(lc_collection, edge_trim_days=0.10)
+    _want_sectors = bool(RC2_RECORD_ALL_GATES or 'V93_SWEET_P2' in host.switches or 'V93_MULTISECTOR_JOINT' in host.switches)
+    _st_kw = {'v93_preprocess': True} if 'V93_PREPROCESS' in host.switches else {}
+    if _want_sectors:
+        _st_kw['return_sector_ids'] = True
+    _st = extract_and_stitch_arrays(lc_collection, edge_trim_days=0.10, **_st_kw)
+    if len(_st) == 7:
+        t, f, ferr, dx, dy, crowdsap, sector_ids = _st
+    else:
+        t, f, ferr, dx, dy, crowdsap = _st
+        sector_ids = np.full(len(t), int(sector), dtype=np.int64)
 
     # Check if CROWDSAP was defaulted or measured from metadata
     is_default_crowdsap = True
@@ -3371,8 +4490,57 @@ def _load_discovery_light_curve(host, sector):
             ledger.record_crowding_gate(crowdsap=float(crowdsap), passed=True, is_default=is_default_crowdsap)
         except Exception as _obs_exc:
             record_suppressed_failure("ledger.record_crowding_gate", _obs_exc)  # C1d
+    if 'V93_MULTISECTOR_JOINT' in host.switches:
+        try:
+            _all_joint = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="SPOC", exptime=120)
+        except Exception as exc:
+            logger.warning("Joint sector query failed for TIC %s (%s); single-sector search", tic_id, exc)
+            host.note_degradation('JOINT_QUERY_FAILED_SINGLE_SECTOR_FALLBACK', error=type(exc).__name__)
+            _all_joint = ()
+        _joint_extend(_all_joint, tic_id, sector, lc_collection, host)
+        if len(lc_collection) >= 2:
+            _st2 = extract_and_stitch_arrays(lc_collection, edge_trim_days=0.10, **_st_kw)
+            if len(_st2) == 7:
+                t, f, ferr, dx, dy, _, sector_ids = _st2
+            else:
+                t, f, ferr, dx, dy, _ = _st2
+                sector_ids = np.full(len(t), int(sector), dtype=np.int64)
     host.last_sector, host.crowdsap = last_sector, crowdsap
     host.t, host.f, host.ferr, host.dx, host.dy = t, f, ferr, dx, dy
+    host.sector_id = sector_ids
+    # Pre-flare_keep, pre-wotan raw PDCSAP copy for sweet_p2_quadrature (AUD-07)
+    host.t_raw = np.array(t, dtype=float, copy=True)
+    host.f_raw = np.array(f, dtype=float, copy=True)
+    host.sector_id_raw = np.array(sector_ids, dtype=np.int64, copy=True)
+    host.t_untrimmed = None
+    if RC2_RECORD_ALL_GATES or 'V93_LOTO_DOMINANCE' in host.switches:
+        try:
+            _untrim = []
+            _v93p = 'V93_PREPROCESS' in host.switches
+            for _lc_sec in lc_collection:
+                if not hasattr(_lc_sec, 'time') or not hasattr(_lc_sec, 'flux'):
+                    continue
+                _ts = to_numpy(_lc_sec.time)
+                _fs = to_numpy(_lc_sec.flux)
+                if hasattr(_lc_sec, 'quality') and _lc_sec.quality is not None:
+                    _qv = v93_pre.quality_valid(np.asarray(_lc_sec.quality, dtype=int), _v93p)
+                else:
+                    _qv = np.ones_like(_ts, dtype=bool)
+                _vs = np.isfinite(_ts) & np.isfinite(_fs) & (_fs > 0) & _qv
+                if np.sum(_vs) >= 500:
+                    _untrim.append(_ts[_vs])
+            if _untrim:
+                host.t_untrimmed = np.sort(np.concatenate(_untrim))
+        except Exception:
+            host.t_untrimmed = None
+
+
+def _residual_flare_clip(switches, t, f, ferr, dx, dy, trend, in_known):
+    """V93_PREPROCESS: drop upper outliers of f / trend (flares), never the transits; identity when the switch is off."""
+    if 'V93_PREPROCESS' not in switches:
+        return t, f, ferr, dx, dy, trend, in_known
+    k = v93_pre.flare_keep(f / trend)
+    return t[k], f[k], ferr[k], dx[k], dy[k], trend[k], in_known[k]
 
 
 def _mask_and_detrend(host):
@@ -3381,8 +4549,15 @@ def _mask_and_detrend(host):
     t, f, ferr, dx, dy = host.t, host.f, host.ferr, host.dx, host.dy
     med_f = np.median(f)
     mad_std = 1.4826 * np.median(np.abs(f - med_f))
-    keep = f < (med_f + 3.0 * mad_std)
+    # V93_PREPROCESS: no raw-flux clip (it cuts rotation crests); flares are clipped on the detrended residuals below
+    keep = np.ones(len(f), dtype=bool) if 'V93_PREPROCESS' in host.switches else f < (med_f + 3.0 * mad_std)
     t, f, ferr, dx, dy = t[keep], f[keep], ferr[keep], dx[keep], dy[keep]
+    # Item 57.3(c): the sector of every cadence that reaches the search arrays, sliced like t, f, ferr, dx, dy
+    _sid_raw = getattr(host, 'sector_id', None)
+    if 'V93_MULTISECTOR_JOINT' in host.switches and _sid_raw is not None and len(_sid_raw) != len(keep):
+        # P2C2A-R1 P3-3: a sector map that does not follow the cadences must not silently revert to confirmed-by-construction
+        raise ValueError(f"V93_MULTISECTOR_JOINT: sector_id has {len(_sid_raw)} entries for {len(keep)} cadences")
+    sid = np.asarray(_sid_raw)[keep] if ('V93_MULTISECTOR_JOINT' in host.switches and _sid_raw is not None) else None
 
     known_transits = get_known_transits_for_tic(tic_id)
     is_toi_host = len(known_transits) > 0
@@ -3406,7 +4581,10 @@ def _mask_and_detrend(host):
         f_for_trend[in_known_transit] = np.interp(
             t[in_known_transit], t[~in_known_transit], f[~in_known_transit]
         )
-        trend = piecewise_savgol_detrend(t, f_for_trend, mask=None, max_win=601)
+        trend = _detrend(t, f_for_trend, None, host.switches)
+        if sid is not None and 'V93_PREPROCESS' in host.switches:
+            sid = sid[v93_pre.flare_keep(f / trend)]
+        t, f, ferr, dx, dy, trend, in_known_transit = _residual_flare_clip(host.switches, t, f, ferr, dx, dy, trend, in_known_transit)
         flat_f_init = f / trend
         flat_ferr_init = ferr / trend
 
@@ -3418,7 +4596,10 @@ def _mask_and_detrend(host):
         dx_bls = dx[keep_res]
         dy_bls = dy[keep_res]
     else:
-        trend = piecewise_savgol_detrend(t, f, mask=None, max_win=601)
+        trend = _detrend(t, f, None, host.switches)
+        if sid is not None and 'V93_PREPROCESS' in host.switches:
+            sid = sid[v93_pre.flare_keep(f / trend)]
+        t, f, ferr, dx, dy, trend, in_known_transit = _residual_flare_clip(host.switches, t, f, ferr, dx, dy, trend, in_known_transit)
         flat_f_init = f / trend
         flat_ferr_init = ferr / trend
         keep_res = np.ones(len(t), dtype=bool)
@@ -3432,6 +4613,110 @@ def _mask_and_detrend(host):
     host.known_transits, host.is_toi_host, host.in_known_transit = known_transits, is_toi_host, in_known_transit
     host.keep_res, host.t_bls, host.flat_f_bls, host.flat_ferr_bls = keep_res, t_bls, flat_f_bls, flat_ferr_bls
     host.dx_bls, host.dy_bls = dx_bls, dy_bls
+    host.sector_id_bls = sid[keep_res] if sid is not None else None   # aligned with t_bls; host.sector_id_raw stays raw
+
+
+def _whitened_sde_window_pts(periods, switches):
+    """Running-median window (points) of the SDE actually used, or None when the SDE has no such window.
+    V93_ENGINE_TLS: stock TLS SDE, no running median -> None. Legacy Kovacs whitening -> 501. V93_ENGINE_TLS_MAD
+    (mad_sde_from_sr, absolute ln P step), V93_ENGINE_BLS_TLS and V93_SCALE_SDE (scale_invariant_sde, signed step):
+    the +-0.25 ln P window of aldebaran_core.search. The two engines differ only on a descending grid; each branch
+    mirrors its engine and a test patches the engine's median_filter to prove the equality."""
+    if 'V93_ENGINE_TLS' in switches:
+        return None
+    mad = 'V93_ENGINE_TLS_MAD' in switches
+    if not (mad or switches & {'V93_ENGINE_BLS_TLS', 'V93_SCALE_SDE'}):
+        return 501
+    p = np.asarray(periods, float)
+    n = len(p)
+    step = np.diff(np.log(p)) if n > 1 else None
+    dlnp = (float(np.median(np.abs(step) if mad else step)) if n > 1 else 1.0)
+    win = int(max(11, 2 * round(0.25 / max(dlnp, 1e-9)) + 1))
+    return min(win, (n // 2) * 2 - 1) if n > 11 else 1
+
+
+def _v93_star(scan):
+    """(R*, M*) in solar units for the duration grid; NaN (a solar star) when the TIC query fails or has no values."""
+    if scan.star_info_cache is None:
+        try:
+            scan.star_info_cache = get_stellar_and_gaia_params(scan.tic_id)
+        except Exception as exc:
+            logger.warning("TIC parameters unavailable for the duration grid of TIC %s (%s)", scan.tic_id, exc)
+            _note_degradation(scan, 'TIC_PARAMS_UNAVAILABLE_SOLAR_STAR_GRID', error=type(exc).__name__)
+            return float('nan'), float('nan')
+    info = scan.star_info_cache
+    if info.get('tic_query_error') or not info.get('has_params'):
+        _note_degradation(scan, 'TIC_PARAMS_UNAVAILABLE_SOLAR_STAR_GRID',
+                          error=str(info.get('tic_query_error') or 'NO_PARAMS')[:80])
+        return float('nan'), float('nan')
+    return float(info['r_star']), float(info['m_star'])
+
+
+def _v93_grid(scan, min_period, max_p):
+    """Period grid and trial durations for the V93 search switches (aldebaran_core.search)."""
+    sw, t = scan.switches, scan.t_bls
+    r_star, m_star = _v93_star(scan)
+    if sw & {'V93_ENGINE_BLS', 'V93_ENGINE_TLS', 'V93_ENGINE_TLS_MAD', 'V93_ENGINE_BLS_TLS', 'V93_MULTISECTOR_JOINT'}:
+        periods, limited = v93_search.log_period_grid(min_period, max_p, float(t[-1] - t[0]))
+        scan.v93_grid_limited = bool(limited)
+    else:  # SEARCH_GRID and SCALE_SDE alone keep the v9.2.0 9000-point linear frequency grid
+        periods = (1.0 / np.linspace(1.0 / max_p, 1.0 / min_period, 9000))[::-1]
+    if 'V93_SEARCH_GRID' in sw:
+        durations = v93_search.duration_grid(max_p, r_star, m_star, max(v93_pre.BIWEIGHT_BANK_DAYS) if 'V93_BIWEIGHT' in sw else None)
+    else:
+        durations = np.linspace(0.045, 0.18, 12)
+    return periods, durations
+
+
+def _v93_tls_threads():
+    env_tls = os.environ.get('ALDEBARAN_TLS_THREADS')
+    if env_tls is not None and str(env_tls).strip() != '':
+        return max(1, int(env_tls))
+    if os.environ.get('OMP_NUM_THREADS') == '1':
+        return 1
+    return max(1, int(os.environ.get('PBS_NCPUS') or 1))
+
+
+def _v93_power(scan, periods, durations, min_period, max_p):
+    """The V93 engines. Returns (bls_res-like with period, transit_time and duration per period, sde per period)."""
+    sw = scan.switches
+    t, f, dy = scan.t_bls, scan.flat_f_bls, scan.flat_ferr_bls
+    r_star, m_star = _v93_star(scan)
+    _bls_hook = BoxLeastSquares(t, f, dy=dy)
+    threads = _v93_tls_threads()
+    if 'V93_ENGINE_TLS_MAD' in sw:
+        res, sde = v93_search.tls_mad_search(
+            t, f, dy, min_period, max_p, r_star, m_star,
+            durations=durations, max_peaks=MAX_PEAKS_PER_STAR, threads=threads,
+        )
+        if hasattr(BoxLeastSquares, '_sink'):
+            BoxLeastSquares._sink['result'] = res
+        return res, sde
+    if 'V93_ENGINE_TLS' in sw:
+        per, sde = v93_search.tls_search(t, f, dy, min_period, max_p, r_star, m_star, threads=threads)
+        res = v93_search.engine_result(t, f, dy, per, sde, durations)
+        top = v93_search.select_distinct_peaks(per, sde, max_peaks=MAX_PEAKS_PER_STAR)
+        res = v93_search.fill_peaks(res, t, f, dy, top, durations)
+        if hasattr(BoxLeastSquares, '_sink'):
+            BoxLeastSquares._sink['result'] = res
+        return res, sde
+    if 'V93_ENGINE_BLS_TLS' in sw:
+        res, sde = v93_search.bls_tls_hybrid_search(t, f, dy, periods, durations, min_period, max_p, r_star, m_star,
+                                                    threads=threads)
+        if hasattr(BoxLeastSquares, '_sink'):
+            BoxLeastSquares._sink['result'] = res
+        return res, sde
+    if 'V93_SEARCH_GRID' in sw:
+        res = v93_search.bls_capped(t, f, dy, periods, durations, r_star, m_star)
+    else:
+        res = _bls_hook.power(periods, durations)
+    if 'V93_SCALE_SDE' in sw:
+        sde, _ = v93_search.scale_invariant_sde(res.power, res.duration, periods)
+    else:
+        sde, _ = compute_whitened_kovacs_sde(res.power, window_pts=501)
+    if hasattr(BoxLeastSquares, '_sink'):
+        BoxLeastSquares._sink['result'] = res
+    return res, sde
 
 
 def _search_bls_peaks(host, min_period, max_period):
@@ -3464,10 +4749,17 @@ def _search_bls_peaks(host, min_period, max_period):
         except Exception as _obs_exc:
             record_suppressed_failure("ledger.record_baseline_gate", _obs_exc)  # C1d
 
-    freqs = np.linspace(1.0 / max_p, 1.0 / min_period, 9000)
-    periods = (1.0 / freqs)[::-1]
-    # Start durations at 0.045d (1.08h) to prevent BLS grid boundary collapse
-    durations = np.linspace(0.045, 0.18, 12)
+    v93_search_on = bool(host.switches & {'V93_SEARCH_GRID', 'V93_SCALE_SDE', 'V93_ENGINE_BLS',
+                                          'V93_ENGINE_TLS', 'V93_ENGINE_TLS_MAD', 'V93_ENGINE_BLS_TLS',
+                                          'V93_MULTISECTOR_JOINT'})
+    if v93_search_on:
+        periods, durations = _v93_grid(host, min_period, max_p)
+        freqs = (1.0 / periods)[::-1]
+    else:
+        freqs = np.linspace(1.0 / max_p, 1.0 / min_period, 9000)
+        periods = (1.0 / freqs)[::-1]
+        # Start durations at 0.045d (1.08h) to prevent BLS grid boundary collapse
+        durations = np.linspace(0.045, 0.18, 12)
 
     if ledger is not None:
         try:
@@ -3483,10 +4775,14 @@ def _search_bls_peaks(host, min_period, max_period):
             record_suppressed_failure("ledger.record_bls_start", _obs_exc)  # C1d
 
     try:
-        bls_model = BoxLeastSquares(t_bls, flat_f_bls, dy=flat_ferr_bls)
-        bls_res = bls_model.power(periods, durations)
-        # Kovács et al. (2002) whitened linear Signal Residue SDE
-        sde_arr, _ = compute_whitened_kovacs_sde(bls_res.power, window_pts=501)
+        if v93_search_on:
+            bls_res, sde_arr = _v93_power(host, periods, durations, min_period, max_p)
+            periods = np.asarray(bls_res.period)
+        else:
+            bls_model = BoxLeastSquares(t_bls, flat_f_bls, dy=flat_ferr_bls)
+            bls_res = bls_model.power(periods, durations)
+            # Kovács et al. (2002) whitened linear Signal Residue SDE
+            sde_arr, _ = compute_whitened_kovacs_sde(bls_res.power, window_pts=501)
         top_peak_indices = get_top_distinct_bls_peaks(periods, sde_arr, max_peaks=MAX_PEAKS_PER_STAR)
     except Exception as bls_exc:
         if ledger is not None:
@@ -3505,11 +4801,19 @@ def _search_bls_peaks(host, min_period, max_period):
                 min_dur=float(durations[0]),
                 max_dur=float(durations[-1]),
                 n_dur=len(durations),
-                window_pts=501,
+                window_pts=_whitened_sde_window_pts(periods, host.switches),  # AUD-13: the window actually used
                 top_peak_indices=[int(idx) for idx in top_peak_indices]
             )
         except Exception as _obs_exc:
             record_suppressed_failure("ledger.record_bls_search", _obs_exc)  # C1d
+    # AUD-12 / F4: search.py (frozen) already labels every TLS-MAD peak whose ephemeris fell back to a box fit.
+    _eph_src = getattr(bls_res, 'peak_ephemeris_source', None)
+    if isinstance(_eph_src, dict):
+        for _i in top_peak_indices:
+            _src = str(_eph_src.get(int(_i), ''))
+            if _src.startswith('box_fallback:'):
+                host.note_degradation('TLS_EPHEMERIS_BOX_FALLBACK', peak_index=int(_i),
+                                      period_days=round(float(periods[int(_i)]), 6), reason=_src.split(':', 1)[1])
     host.periods, host.bls_res, host.sde_arr, host.top_peak_indices = periods, bls_res, sde_arr, top_peak_indices
 
 
@@ -3519,8 +4823,8 @@ def _peak_signal_gates(host, peak):
         host.rc2_trace.update(peak_rank=peak.rank, period_days=peak.best_p, t0_btjd=peak.best_t0,
                               duration_days=peak.best_dur, sde=peak.sde)
     # Filter 1: Signal Detection Efficiency (SDE >= 6.0) & Duty Cycle
-    host.trace_gate('SDE', 'REJECT' if peak.sde < 6.0 else 'PASS', sde=peak.sde)
-    if peak.sde < 6.0:
+    host.trace_gate('SDE', 'REJECT' if peak.sde < host.sde_min else 'PASS', sde=peak.sde)
+    if peak.sde < host.sde_min:
         if host.ledger is not None:
             try:
                 host.ledger.record_low_sde_gate(
@@ -3547,8 +4851,8 @@ def _peak_signal_gates(host, peak):
 
     host.trace_gate('DUTY_CYCLE', 'REJECT' if peak.best_dur / peak.best_p > 0.095 else 'PASS', duty_cycle=peak.best_dur / peak.best_p)
     if (peak.best_dur / peak.best_p) > 0.095:
-        host.reject(peak, "REJECT_DUTY_CYCLE", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.3f}d]: Duty cycle too wide ({peak.best_dur/peak.best_p:.2f}) -> Sinusoidal variable", defer=False)
-        return NEXT_RANK
+        if host.reject(peak, "REJECT_DUTY_CYCLE", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.3f}d]: Duty cycle too wide ({peak.best_dur/peak.best_p:.2f}) -> Sinusoidal variable", defer=True):
+            return NEXT_RANK
 
     # Harmonic protection: reject integer/fractional period multiples of masked known TOI planets
     if host.is_toi_host:
@@ -3559,6 +4863,10 @@ def _peak_signal_gates(host, peak):
             for num, den in [(1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2), (1, 4), (4, 1)]:
                 exp_p = pk * (num / den)
                 if abs(peak.best_p - exp_p) / exp_p < 0.015:
+                    if 'V93_TOI_RESONANCE_T0' in host.switches and not v93_vet.epochs_overlap(
+                            host.t, peak.best_p, peak.best_t0, peak.best_dur,
+                            pk, kp['t0'], kp['duration']):
+                        continue
                     is_harmonic = True
                     harmonic_reason = f"Harmonic {num}/{den} of known TOI {kp['toi']} (P={pk:.4f}d)"
                     break
@@ -3566,25 +4874,29 @@ def _peak_signal_gates(host, peak):
                 break
         host.trace_gate('KNOWN_PLANET_HARMONIC', 'REJECT' if is_harmonic else 'PASS', reason=harmonic_reason)
         if is_harmonic:
-            host.reject(peak, "REJECT_KNOWN_PLANET_HARMONIC", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.4f}d]: {harmonic_reason}", defer=False)
-            return NEXT_RANK
+            if host.reject(peak, "REJECT_KNOWN_PLANET_HARMONIC", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.4f}d]: {harmonic_reason}", defer=True):
+                return NEXT_RANK
 
     phase_full = fold_phase_centered(host.t, peak.best_t0, peak.best_p, in_days=True)
     peak.phase = phase_full[host.keep_res]
     transit_mask = (np.abs(phase_full) < (0.6 * peak.best_dur)) | host.in_known_transit
+    peak.transit_mask = transit_mask
 
     host.trace_gate('POINTS', 'REJECT' if np.sum(np.abs(peak.phase) < (0.6 * peak.best_dur)) < 6 or np.sum(~transit_mask) < 100 else 'PASS',
                     n_in=int(np.sum(np.abs(peak.phase) < (0.6 * peak.best_dur))), n_out=int(np.sum(~transit_mask)))
     if np.sum(np.abs(peak.phase) < (0.6 * peak.best_dur)) < 6 or np.sum(~transit_mask) < 100:
-        host.reject(peak, "REJECT_POINTS", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.3f}d]: Insufficient in-transit points", defer=False)
-        return NEXT_RANK
+        if host.reject(peak, "REJECT_POINTS", f"REJECT [SDE={peak.sde:.1f}, P={peak.best_p:.3f}d]: Insufficient in-transit points", defer=True):
+            return NEXT_RANK
+
+    if 'V93_SEARCH_GRID' in host.switches:  # diagnostic only: never a veto (the 13.7 d band alone never sets the flag)
+        host.trace_gate('ORBIT_GAP_ARTIFACT_DIAG', 'FLAG' if (_og := v93_search.orbit_gap_artifact(host.t, peak.best_p, peak.best_t0, peak.best_dur))['flag'] else 'PASS', **_og)
 
     f_for_ref = host.f.copy()
     if host.is_toi_host and np.any(host.in_known_transit):
         f_for_ref[host.in_known_transit] = np.interp(
             host.t[host.in_known_transit], host.t[~host.in_known_transit], host.f[~host.in_known_transit]
         )
-    trend_refined = piecewise_savgol_detrend(host.t, f_for_ref, mask=transit_mask, max_win=601)
+    trend_refined = _detrend(host.t, f_for_ref, transit_mask, host.switches, duration=peak.best_dur)
     peak.flat_f = (host.f / trend_refined)[host.keep_res]
     peak.flat_ferr = (host.ferr / trend_refined)[host.keep_res]
     peak.t_curr_eval = host.t_bls
@@ -3593,13 +4905,16 @@ def _peak_signal_gates(host, peak):
 
     peak.in_tr = np.abs(peak.phase) < (0.45 * peak.best_dur)
     peak.out_tr = np.abs(peak.phase) > (0.65 * peak.best_dur)
-    peak.baseline = float(np.nanmedian(peak.flat_f[peak.out_tr]))
-    peak.depth_ppm = float((peak.baseline - np.nanmean(peak.flat_f[peak.in_tr])) * 1e6)
+    peak.baseline = float(np.nanmedian(peak.flat_f[peak.out_tr])) if np.any(peak.out_tr) else 1.0
+    peak.depth_ppm = float((peak.baseline - np.nanmean(peak.flat_f[peak.in_tr])) * 1e6) if np.any(peak.in_tr) else float('nan')
     # SPOC PDCSAP light curves are already corrected for aperture crowding (CROWDSAP).
     # Do NOT divide by crowdsap again to prevent double dilution overcorrection.
     peak.true_depth_ppm = peak.depth_ppm
     full_t14_mask = np.abs(peak.phase) < (0.5 * peak.best_dur)
-    full_t14_depth_ppm = float((peak.baseline - np.nanmean(peak.flat_f[full_t14_mask])) * 1e6)
+    full_t14_depth_ppm = float((peak.baseline - np.nanmean(peak.flat_f[full_t14_mask])) * 1e6) if np.any(full_t14_mask) else float('nan')
+    if 'V93_FULL_T14_DEPTH' in host.switches:
+        peak.depth_ppm = v93_vet.full_t14_depth(peak.phase, peak.flat_f, peak.best_dur, peak.baseline)
+        peak.true_depth_ppm = peak.depth_ppm
     logger.info("RC2_DEPTH peak=%s core_depth_ppm=%s full_t14_depth_ppm=%s",
                 peak.rank, peak.depth_ppm, full_t14_depth_ppm)
 
@@ -3608,9 +4923,10 @@ def _peak_signal_gates(host, peak):
     # Filter 2: Transit depth bounds, transit-scaled baseline SNR & mean shoulder check
     depth_upper_failed = (not np.isfinite(full_t14_depth_ppm) or full_t14_depth_ppm > 33000 if 'DEPTH_FULL_T14' in host.switches else
                           peak.true_depth_ppm > (35000 if 'DEPTH_UPPER' in host.switches else 30000))
-    host.trace_gate('DEPTH', 'REJECT' if depth_upper_failed or peak.depth_ppm < 180 else 'PASS',
+    depth_rejected = bool(depth_upper_failed or not np.isfinite(peak.depth_ppm) or peak.depth_ppm < 180)
+    host.trace_gate('DEPTH', 'REJECT' if depth_rejected else 'PASS',
                     core_depth_ppm=peak.depth_ppm, full_t14_depth_ppm=full_t14_depth_ppm)
-    if depth_upper_failed or peak.depth_ppm < 180:
+    if depth_rejected:
         host.peak_evidence = dict(
             peak_rank=int(peak.rank),
             period_days=float(peak.best_p),
@@ -3620,8 +4936,8 @@ def _peak_signal_gates(host, peak):
                 'gate': 'DEPTH',
                 'status': 'REJECT',
                 'metrics': {
-                    'depth_ppm': float(peak.depth_ppm),
-                    'true_depth_ppm': float(peak.true_depth_ppm),
+                    'depth_ppm': float(peak.depth_ppm) if np.isfinite(peak.depth_ppm) else None,
+                    'true_depth_ppm': float(peak.true_depth_ppm) if np.isfinite(peak.true_depth_ppm) else None,
                 },
             }],
             disposition='REJECT',
@@ -3637,44 +4953,71 @@ def _peak_shape_gates(host, peak):
     peak.win_phase = min(0.15 * peak.best_p, 3.0 * peak.best_dur)
     peak.vis = np.abs(peak.phase) <= peak.win_phase
     bins = np.linspace(-peak.win_phase, peak.win_phase, 41)
-    peak.bin_means, bin_edges, _ = stats.binned_statistic(peak.phase[peak.vis], peak.flat_f[peak.vis], statistic="mean", bins=bins)
-    peak.bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    if np.any(peak.vis):
+        peak.bin_means, bin_edges, _ = stats.binned_statistic(peak.phase[peak.vis], peak.flat_f[peak.vis], statistic="mean", bins=bins)
+        peak.bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    else:
+        peak.bin_means = np.full(40, np.nan)
+        peak.bin_centers = 0.5 * (bins[:-1] + bins[1:])
     bin_width = (2.0 * peak.win_phase) / 40.0
     n_bins_in_tr = max(1.0, peak.best_dur / bin_width)
 
-    oot_bins = np.abs(peak.bin_centers) > (0.75 * peak.best_dur)
+    oot_bins = (np.abs(peak.bin_centers) > (0.75 * peak.best_dur)) & np.isfinite(peak.bin_means)
     if np.sum(oot_bins) >= 6:
         oot_std_ppm = float(np.nanstd(peak.bin_means[oot_bins]) * 1e6)
         oot_se_transit_ppm = oot_std_ppm / np.sqrt(n_bins_in_tr)
+        if 'V93_REDNOISE_VETTING' in host.switches:
+            noise = v93_vet.block_noise(peak.t_curr_eval, peak.flat_f, peak.out_tr, peak.best_dur,
+                phase=peak.phase, orbit_num=compute_orbit_number(peak.t_curr_eval, peak.best_t0, peak.best_p),
+                period=peak.best_p, baseline=peak.baseline)
+            n_events = len(np.unique(compute_orbit_number(peak.t_curr_eval[peak.in_tr], peak.best_t0, peak.best_p))) if np.any(peak.in_tr) else 0
+            oot_se_transit_ppm = v93_vet.mean_error_ppm(oot_se_transit_ppm, noise, max(n_events, 1))
+            host.trace_gate('REDNOISE_MORPHOLOGY', noise['status'], block_noise=noise)
 
-        left_sh = (peak.bin_centers < -0.55 * peak.best_dur) & (peak.bin_centers > -1.50 * peak.best_dur)
-        right_sh = (peak.bin_centers > 0.55 * peak.best_dur) & (peak.bin_centers < 1.50 * peak.best_dur)
+        left_sh = (peak.bin_centers < -0.55 * peak.best_dur) & (peak.bin_centers > -1.50 * peak.best_dur) & np.isfinite(peak.bin_means)
+        right_sh = (peak.bin_centers > 0.55 * peak.best_dur) & (peak.bin_centers < 1.50 * peak.best_dur) & np.isfinite(peak.bin_means)
         l_bump = float((np.nanmean(peak.bin_means[left_sh]) - peak.baseline) * 1e6) if np.any(left_sh) else 0.0
         r_bump = float((np.nanmean(peak.bin_means[right_sh]) - peak.baseline) * 1e6) if np.any(right_sh) else 0.0
         shoulder_bump_ppm = max(l_bump, r_bump)
+        shoulder_limit_ppm = .35 * peak.depth_ppm
+        if 'V93_REDNOISE_VETTING' in host.switches:
+            shoulder_limit_ppm = max(shoulder_limit_ppm, 5.5 * oot_se_transit_ppm)
 
-        host.trace_gate('MORPHOLOGY', 'REJECT' if peak.depth_ppm < 5.5 * oot_se_transit_ppm or shoulder_bump_ppm > 0.35 * peak.depth_ppm else 'PASS',
+        morph_reject = bool(not np.isfinite(peak.depth_ppm) or peak.depth_ppm < 5.5 * oot_se_transit_ppm or shoulder_bump_ppm > shoulder_limit_ppm)
+        host.trace_gate('MORPHOLOGY', 'REJECT' if morph_reject else 'PASS',
                         depth_ppm=peak.depth_ppm, oot_se_transit_ppm=oot_se_transit_ppm, shoulder_bump_ppm=shoulder_bump_ppm)
-        if peak.depth_ppm < 5.5 * oot_se_transit_ppm or shoulder_bump_ppm > 0.35 * peak.depth_ppm:
+        if morph_reject:
             if host.reject(peak, "REJECT_MORPHOLOGY", f"REJECT {peak.base_telemetry}: Wavy baseline / shoulder bump (OOT_std={oot_std_ppm:.0f}ppm, Bump={shoulder_bump_ppm:.0f}ppm)"):
                 return NEXT_RANK
+    else:
+        if 'V93_REDNOISE_VETTING' in host.switches:
+            host.trace_gate('REDNOISE_MORPHOLOGY', 'NOT_EVALUATED', reason='INSUFFICIENT_OOT_BINS', n_oot_bins=int(np.sum(oot_bins)))
+        host.trace_gate('MORPHOLOGY', 'NOT_EVALUATED', reason='INSUFFICIENT_OOT_BINS', n_oot_bins=int(np.sum(oot_bins)))
 
     peak.v_shape_warning = False
-    host.trace_gate('V_SHAPE', 'PASS', applicable=bool(peak.true_depth_ppm > 4000))
-    if peak.true_depth_ppm > 4000:
-        core_mask = np.abs(peak.phase) < (0.18 * peak.best_dur)
-        wing_mask = (np.abs(peak.phase) > (0.24 * peak.best_dur)) & (np.abs(peak.phase) < (0.44 * peak.best_dur))
-        if np.sum(core_mask) >= 3 and np.sum(wing_mask) >= 3:
-            core_depth = float((peak.baseline - np.nanmean(peak.flat_f[core_mask])) * 1e6)
-            wing_depth = float((peak.baseline - np.nanmean(peak.flat_f[wing_mask])) * 1e6)
-            peak.v_shape_warning = bool(core_depth > 0 and (wing_depth / core_depth) < 0.48)
-            host.trace_gate('V_SHAPE', 'WARN' if peak.v_shape_warning and 'V_SHAPE_FLAG' in host.switches else ('REJECT' if peak.v_shape_warning else 'PASS'),
-                            core_depth_ppm=core_depth, wing_depth_ppm=wing_depth, warning=peak.v_shape_warning)
-            if peak.v_shape_warning and 'V_SHAPE_FLAG' in host.switches:
-                logger.info('V_SHAPE_GRAZING_WARN peak=%s wing/core=%s', peak.rank, wing_depth / core_depth)
-            if peak.v_shape_warning and 'V_SHAPE_FLAG' not in host.switches:
-                if host.reject(peak, "REJECT_V_SHAPE", f"REJECT {peak.base_telemetry}: Sharp V-shaped grazing profile (wing/core={wing_depth/core_depth:.2f}) -> Grazing EB"):
-                    return NEXT_RANK
+    peak.v_shape_ratio = None
+    core_mask = np.abs(peak.phase) < (0.18 * peak.best_dur)
+    wing_mask = (np.abs(peak.phase) > (0.24 * peak.best_dur)) & (np.abs(peak.phase) < (0.44 * peak.best_dur))
+    v_applicable = bool(np.isfinite(peak.true_depth_ppm) and peak.true_depth_ppm > 4000)
+    core_depth, wing_depth = None, None
+    if np.sum(core_mask) >= 3 and np.sum(wing_mask) >= 3:
+        core_depth = float((peak.baseline - np.nanmean(peak.flat_f[core_mask])) * 1e6)
+        wing_depth = float((peak.baseline - np.nanmean(peak.flat_f[wing_mask])) * 1e6)
+        if np.isfinite(core_depth) and core_depth > 0 and np.isfinite(wing_depth):
+            peak.v_shape_ratio = float(wing_depth / core_depth)
+    if v_applicable and peak.v_shape_ratio is not None:
+        peak.v_shape_warning = bool(peak.v_shape_ratio < 0.48)
+        host.trace_gate('V_SHAPE', 'WARN' if peak.v_shape_warning and 'V_SHAPE_FLAG' in host.switches else ('REJECT' if peak.v_shape_warning else 'PASS'),
+                        applicable=True, core_depth_ppm=core_depth, wing_depth_ppm=wing_depth,
+                        v_shape_ratio=peak.v_shape_ratio, warning=peak.v_shape_warning)
+        if peak.v_shape_warning and 'V_SHAPE_FLAG' in host.switches:
+            logger.info('V_SHAPE_GRAZING_WARN peak=%s wing/core=%s', peak.rank, peak.v_shape_ratio)
+        if peak.v_shape_warning and 'V_SHAPE_FLAG' not in host.switches:
+            if host.reject(peak, "REJECT_V_SHAPE", f"REJECT {peak.base_telemetry}: Sharp V-shaped grazing profile (wing/core={peak.v_shape_ratio:.2f}) -> Grazing EB"):
+                return NEXT_RANK
+    else:
+        host.trace_gate('V_SHAPE', 'PASS', applicable=v_applicable, core_depth_ppm=core_depth,
+                        wing_depth_ppm=wing_depth, v_shape_ratio=peak.v_shape_ratio, warning=False)
 
     # Filter 3: Multiplicity (>= 3 transits), Odd-Even symmetry & Phase 0.5 Secondary Eclipse Test
     peak.orbit_num = compute_orbit_number(peak.t_curr_eval, peak.best_t0, peak.best_p)
@@ -3717,6 +5060,11 @@ def _peak_binary_gates(host, peak):
     if peak.v_shape_warning and 'V_SHAPE_FLAG' in host.switches:
         host.peak_evidence['warnings'] = ['V_SHAPE_GRAZING_WARN']
     host.vetting_diagnostics.append(host.peak_evidence)
+    if 'V93_ZOE_2VS1' in host.switches:
+        feature = v93_vet.odd_even_2vs1(peak.t_curr_eval, peak.flat_f, peak.phase, peak.orbit_num,
+                                        peak.best_dur, peak.baseline, peak.best_p)
+        host.peak_evidence['v93_zoe_2vs1'] = feature
+        host.note_gate('ZOE_2VS1_DIAGNOSTIC', 'FLAG' if feature.get('flag') else feature['status'], feature=feature)
     peak.odd_even_sigma = peak.odd_even_result.sigma
     if peak.odd_even_not_testable:
         host.peak_evidence['odd_even_metrics'].update(sigma=None, odd_err=None, even_err=None)
@@ -3742,6 +5090,32 @@ def _peak_binary_gates(host, peak):
     if len(tr_orbits) >= 4 and consistency_frac < 0.60:
         if host.reject(peak, "REJECT_INCONSISTENT_TRANSITS", f"REJECT {peak.base_telemetry}: Inconsistent individual transits ({neg_transits}/{len(tr_orbits)} show dip) -> Noise cluster"):
             return NEXT_RANK
+
+    if RC2_RECORD_ALL_GATES or 'V93_LOTO_DOMINANCE' in host.switches:
+        n_before_trim = None
+        if getattr(host, 't_untrimmed', None) is not None:
+            _ph_untrim = fold_phase_centered(host.t_untrimmed, peak.best_t0, peak.best_p, in_days=True)
+            _orb_untrim = compute_orbit_number(host.t_untrimmed, peak.best_t0, peak.best_p)
+            _in_untrim = np.abs(_ph_untrim) < (0.5 * peak.best_dur)
+            n_before_trim = int(len(np.unique(_orb_untrim[_in_untrim])))
+        n_after_trim = int(len(np.unique(peak.orbit_num[np.abs(peak.phase) < (0.5 * peak.best_dur)])))
+        loto_info = v93_vet.loto_dominance(
+            peak.t_curr_eval, peak.flat_f, peak.phase, peak.orbit_num,
+            peak.best_dur, peak.best_p, peak.baseline,
+            n_transits_before_edge_trim=n_before_trim,
+            n_transits_after_edge_trim=n_after_trim,
+        )
+        if 'V93_LOTO_DOMINANCE' in host.switches:
+            host.peak_evidence['v93_loto'] = loto_info
+            host.note_gate('LOTO_DOMINANCE', loto_info['status'], **{k: v for k, v in loto_info.items() if k != 'status'})
+        else:
+            host.trace_gate('LOTO_DOMINANCE', loto_info['status'], **{k: v for k, v in loto_info.items() if k != 'status'})
+        if 'V93_LOTO_DOMINANCE' in host.switches and loto_info['status'] == 'OK':
+            if (loto_info['loto_snr'] is not None and loto_info['loto_snr'] < 3.0) or (
+                    loto_info['max_ses_to_mes'] is not None and loto_info['max_ses_to_mes'] > 0.85):
+                if host.reject(peak, "REJECT_SINGLE_EVENT_DOMINANCE",
+                               f"REJECT {peak.base_telemetry}: Single-event dominance (LOTO_SNR={loto_info['loto_snr']:.2f}, max_SES/MES={loto_info['max_ses_to_mes']:.3f})"):
+                    return NEXT_RANK
 
     # Secondary Eclipse Test (full out-of-transit scan for eccentric EBs with Sidak-Bonferroni trials correction)
     # ARGON_DECISIONS item 28.3 (SCI-79): before the secondary scan, mask transits of confirmed independent
@@ -3785,6 +5159,50 @@ def _peak_binary_gates(host, peak):
         )):
             return NEXT_RANK
 
+    if RC2_RECORD_ALL_GATES or 'V93_MODEL_SHIFT' in host.switches:
+        ms_info = v93_vet.model_shift_uniqueness(
+            t_sec_eval, f_sec_eval, peak.best_p, peak.best_t0, peak.best_dur, baseline=peak.baseline
+        )
+        if 'V93_MODEL_SHIFT' in host.switches:
+            host.peak_evidence['v93_model_shift'] = ms_info
+            host.note_gate('MODEL_SHIFT', ms_info['status'], **{k: v for k, v in ms_info.items() if k != 'status'})
+        else:
+            host.trace_gate('MODEL_SHIFT', ms_info['status'], **{k: v for k, v in ms_info.items() if k != 'status'})
+        if 'V93_MODEL_SHIFT' in host.switches and ms_info['status'] == 'OK':
+            if (ms_info['sec_snr'] is not None and ms_info['sec_snr'] > 4.5
+                    and (ms_info.get('sec_to_pri_depth_ratio') or 0.0) >= 0.05):
+                if host.reject(peak, "REJECT_SECONDARY_ECLIPSE",
+                               f"REJECT {peak.base_telemetry}: Model-Shift secondary SNR={ms_info['sec_snr']:.2f} > 4.5, ratio={ms_info['sec_to_pri_depth_ratio']:.3f} >= 0.05 (phi={ms_info['sec_phi']:.2f})"):
+                    return NEXT_RANK
+
+    if RC2_RECORD_ALL_GATES or 'V93_SWEET_P2' in host.switches:
+        t_raw = getattr(host, 't_raw', host.t)
+        f_raw = getattr(host, 'f_raw', host.f)
+        sec_raw = getattr(host, 'sector_id_raw', getattr(host, 'sector_id', np.full(len(t_raw), int(getattr(host, 'last_sector', 0)), dtype=np.int64)))
+        phase_raw = fold_phase_centered(t_raw, peak.best_t0, peak.best_p, in_days=True)
+        known_mask_raw = (compute_known_transit_mask(t_raw, host.known_transits)
+                          if getattr(host, 'is_toi_host', False) and getattr(host, 'known_transits', None)
+                          else np.zeros(len(t_raw), dtype=bool))
+        transit_mask_raw = (np.abs(phase_raw) < (0.6 * peak.best_dur)) | known_mask_raw
+        sweet_info = v93_vet.sweet_p2_quadrature(
+            t_raw, f_raw, sec_raw, transit_mask_raw, peak.best_p, peak.best_t0, peak.best_dur, depth_ppm=peak.depth_ppm
+        )
+        if 'V93_SWEET_P2' in host.switches:
+            host.peak_evidence['v93_sweet_p2'] = sweet_info
+            host.note_gate('SWEET_P2', sweet_info['status'], **{k: v for k, v in sweet_info.items() if k != 'status'})
+        else:
+            host.trace_gate('SWEET_P2', sweet_info['status'], **{k: v for k, v in sweet_info.items() if k != 'status'})
+        if 'V93_SWEET_P2' in host.switches and sweet_info['status'] == 'OK':
+            if (sweet_info['A_quad'] is not None and sweet_info['A_quad'] > 0
+                    and sweet_info['sweet_p2_snr'] is not None and sweet_info['sweet_p2_snr'] > 4.0
+                    and sweet_info['A_quad'] > 2.0 * abs(sweet_info['A_sin'] or 0.0)
+                    and (sweet_info['a_quad_to_depth'] or 0.0) >= 0.50):
+                if host.reject(peak, "REJECT_SWEET_ELLIPSOIDAL",
+                               f"REJECT {peak.base_telemetry}: Phase-locked P/2 quadrature A_quad={sweet_info['A_quad']:.0f}ppm ({sweet_info['sweet_p2_snr']:.1f}sigma)"):
+                    return NEXT_RANK
+            elif sweet_info['sweet_p_snr'] is not None and sweet_info['sweet_p_snr'] > 4.0:
+                peak.vet_holds.append(f"REVIEW_SWEET_P_MODULATION: snr={sweet_info['sweet_p_snr']:.2f}")
+
     # Filter 4: Astrometric centroid stability. ARGON_DECISIONS item 34: finite cadences only; without usable
     # centroid data the gate is NOT_EVALUATED (CENTROID_NOT_EVALUATED), neither a pass nor a reject.
     centroid = evaluate_centroid_gate(peak.flat_f, peak.dx_curr_eval, peak.dy_curr_eval, peak.in_tr, peak.out_tr, time=peak.t_curr_eval)
@@ -3801,11 +5219,40 @@ def _peak_binary_gates(host, peak):
             return NEXT_RANK
 
 
+def _trace_remaining_stellar_gates(scan, peak, stopped_status):
+    """Record downstream stellar trace metrics under RC2_RECORD_ALL_GATES after REJECT_EVOLVED_STAR / REJECT_RUWE."""
+    info = scan.star_info_cache or {}
+    r_star = info.get("r_star")
+    m_star = info.get("m_star")
+    ruwe = info.get("ruwe")
+    if stopped_status == 'REJECT_EVOLVED_STAR':
+        if info.get('gaia_query_error'):
+            scan.trace_gate('RUWE', 'MISSING_INPUT', query_error=info['gaia_query_error'])
+        else:
+            scan.trace_gate('RUWE', 'REJECT' if ruwe is not None and np.isfinite(ruwe) and ruwe > 1.4 else ('MISSING_INPUT' if ruwe is None or not np.isfinite(ruwe) else 'PASS'), ruwe=ruwe)
+    scan.trace_gate('RADIUS', 'REJECT' if peak.r_planet_earth > 15.0 or peak.r_planet_earth < 0.8 else 'PASS', r_planet_earth=peak.r_planet_earth)
+    if r_star is not None and m_star is not None and np.isfinite(r_star) and np.isfinite(m_star):
+        rp_rs = np.sqrt(max(peak.true_depth_ppm, 0.0) * 1e-6) if np.isfinite(peak.true_depth_ppm) else 0.0
+        nom_max_dur_hr, min_dur_hr, max_dur_hr = compute_keplerian_duration_bounds_hours(
+            peak.best_p, r_star, info.get("e_r_star", 0.0), m_star, info.get("e_m_star", 0.0), rp_rs
+        )
+        obs_dur_hr = days_to_hours(peak.best_dur)
+        scan.trace_gate('KEPLER_DURATION_LONG', 'REJECT' if obs_dur_hr > max_dur_hr else 'PASS',
+                        observed_hours=obs_dur_hr, upper_hours=max_dur_hr, nominal_hours=nom_max_dur_hr)
+        scan.trace_gate('KEPLER_DURATION_SHORT', 'REJECT' if obs_dur_hr < min_dur_hr else 'PASS',
+                        observed_hours=obs_dur_hr, lower_hours=min_dur_hr)
+
+
 def _peak_stellar_gates(host, peak):
     """Filter 5: stellar parameters, Gaia DR3 RUWE, dilution-corrected Rp and the Keplerian duration bound."""
     if host.star_info_cache is None:
         host.star_info_cache = get_stellar_and_gaia_params(host.tic_id)
     star_info_cache = host.star_info_cache
+    if 'V93_GAIA_SOFT_FLAGS' in host.switches:
+        gaia_info = v93_pixel.read_gaia_cache(V93_GAIA_CACHE_PATH, V93_GAIA_CACHE_SHA256, host.tic_id)
+        host.peak_evidence['v93_gaia_soft'] = gaia_info
+        host.note_gate('GAIA_SOFT_DIAGNOSTIC', 'FLAG' if gaia_info['flags'] else gaia_info['status'], diagnostics=gaia_info)
+
     # ARGON_DECISIONS item 29.3: a failed TIC query is an incomplete evaluation (host ERROR), not a statement
     # that the catalog lacks R_star/Teff.
     if star_info_cache.get('tic_query_error'):
@@ -3815,8 +5262,6 @@ def _peak_stellar_gates(host, peak):
         return host.end_host(peak, "ERROR", f"ERROR {peak.base_telemetry}: TIC stellar parameter query failed ({star_info_cache['tic_query_error']})")
     host.note_gate('STELLAR_INPUT', 'PASS' if star_info_cache['has_params'] else 'MISSING_INPUT')
     if not star_info_cache["has_params"]:
-        if host.downstream_unavailable(peak):
-            return NEXT_RANK
         return host.end_host(peak, "REJECT_NO_STELLAR_PARAMS", f"REJECT {peak.base_telemetry}: Missing measured R_star/Teff in TIC catalog")
 
     r_star = star_info_cache["r_star"]
@@ -3825,15 +5270,13 @@ def _peak_stellar_gates(host, peak):
     ruwe = star_info_cache["ruwe"]
     peak.r_star, peak.m_star, peak.teff, peak.ruwe = r_star, m_star, teff, ruwe
 
-    rp_rs = np.sqrt(max(peak.true_depth_ppm, 0.0) * 1e-6)
+    rp_rs = np.sqrt(max(peak.true_depth_ppm, 0.0) * 1e-6) if np.isfinite(peak.true_depth_ppm) else 0.0
     peak.r_planet_earth = float(r_star * rp_rs * 109.076)
     peak.ext_telemetry = f"[Peak#{peak.rank} | SDE={peak.sde:.1f} | P={peak.best_p:.4f}d | Depth={peak.depth_ppm:.0f}ppm | Rp={peak.r_planet_earth:.1f}R_E | R*={r_star:.2f}R_Sun | RUWE={ruwe:.2f}]"
 
     host.note_gate('EVOLVED_STAR', 'REJECT' if r_star > 1.75 or teff > 9500 else 'PASS',
                    _trace_metrics=dict(r_star_solar=r_star, teff_kelvin=teff))
     if r_star > 1.75 or teff > 9500:
-        if host.downstream_unavailable(peak):
-            return NEXT_RANK
         return host.end_host(peak, "REJECT_EVOLVED_STAR", f"REJECT {peak.ext_telemetry}: Evolved giant or hot subdwarf host")
 
     # ARGON_DECISIONS item 29.1: a failed Gaia query ends the host ERROR after the evolved-star gate; only a
@@ -3846,8 +5289,6 @@ def _peak_stellar_gates(host, peak):
     host.note_gate('RUWE', 'REJECT' if np.isfinite(ruwe) and ruwe > 1.4 else ('MISSING_INPUT' if not np.isfinite(ruwe) else 'PASS'),
                    _trace_metrics=dict(ruwe=ruwe))
     if np.isfinite(ruwe) and ruwe > 1.4:
-        if host.downstream_unavailable(peak):
-            return NEXT_RANK
         return host.end_host(peak, "REJECT_RUWE", f"REJECT {peak.ext_telemetry}: Unresolved binary companion (RUWE > 1.4)")
 
     host.note_gate('RADIUS', 'REJECT' if peak.r_planet_earth > 15.0 or peak.r_planet_earth < 0.8 else 'PASS', r_planet_earth=peak.r_planet_earth)
@@ -3872,30 +5313,78 @@ def _peak_stellar_gates(host, peak):
             return NEXT_RANK
 
 
+def _tpf_call(scan, *args, **kw):
+    """scan.tpf_check, with the stitched sectors added for the V93_MULTISECTOR_JOINT fallback (item 57.3(b)); a
+    tpf_check that does not take joint_sectors (a unit-test mock) is called without it."""
+    if 'V93_MULTISECTOR_JOINT' in scan.switches and len(scan.joint_sectors) >= 2:
+        try:
+            return scan.tpf_check(*args, joint_sectors=scan.joint_sectors, **kw)
+        except TypeError:
+            pass
+    return scan.tpf_check(*args, **kw)
+
+
 def _peak_pixel_gate(host, peak):
     """Filter 6: pixel-level TPF localization."""
+    import copy
     # Filter 6: Pixel-level TPF localization & strict dipole rejection (SCI-09: carry companion known_transits mask,
     # excluding any known transit at the candidate's own period so we never mask the candidate itself)
     peak.companion_known_transits = [
         kp for kp in (host.known_transits or [])
         if not is_commensurate_period(peak.best_p, float(kp["period"]), tol=0.03, max_k=1)
     ] if (host.is_toi_host and host.known_transits) else []
-    if peak.companion_known_transits:
+    want_details = bool('V93_DIFF_IMAGE_CENTROID' in host.switches or 'V93_DIFF_GAUSS_CENTROID' in host.switches
+                        or 'V93_CORE_VS_HALO' in host.switches or RC2_RECORD_ALL_GATES)
+    pixel_details = {} if want_details else None
+    if want_details:
         try:
-            tpf_ok, tpf_reason, peak.diff_image, peak.aperture = host.tpf_check(
-                host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur, known_transits=peak.companion_known_transits
+            tpf_ok, tpf_reason, peak.diff_image, peak.aperture = _tpf_call(
+                host, host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur,
+                known_transits=peak.companion_known_transits, details=pixel_details)
+        except TypeError:
+            tpf_ok, tpf_reason, peak.diff_image, peak.aperture = _tpf_call(
+                host, host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur)
+        if pixel_details.get('vr_tpf_info') is not None:
+            _vr_status = pixel_details['vr_tpf_info'].get('vr_tpf_status', 'OK')
+            host.trace_gate('VR_TPF_DECIDE', _vr_status,
+                            outcome=pixel_details.get('vr_tpf_outcome'),
+                            reason=pixel_details.get('vr_tpf_reason'),
+                            **pixel_details['vr_tpf_info'],
+                            **(pixel_details.get('wcs_diag') or {}))
+        _dc = pixel_details.get('difference_centroid') or {}
+        _dc_status = _dc.get('status') or 'NOT_EVALUATED'
+        if 'V93_DIFF_IMAGE_CENTROID' in host.switches or 'V93_DIFF_GAUSS_CENTROID' in host.switches:
+            host.peak_evidence['v93_pixel'] = pixel_details
+            host.note_gate('DIFF_IMAGE_CENTROID', _dc_status if _dc else 'NOT_EVALUATED', **pixel_details)
+        else:
+            host.trace_gate('DIFF_IMAGE_CENTROID', _dc_status if _dc else 'NOT_EVALUATED', **pixel_details)
+        _halo = pixel_details.get('core_vs_halo') or {'status': 'NOT_EVALUATED', 'n_valid_events': 0, 'reason': 'NOT_EVALUATED'}
+        if 'V93_CORE_VS_HALO' in host.switches:
+            host.peak_evidence['v93_core_vs_halo'] = _halo
+            host.note_gate('CORE_VS_HALO', _halo.get('status', 'NOT_EVALUATED'), **{k: v for k, v in _halo.items() if k != 'status'})
+        else:
+            host.trace_gate('CORE_VS_HALO', _halo.get('status', 'NOT_EVALUATED'), **{k: v for k, v in _halo.items() if k != 'status'})
+    elif peak.companion_known_transits:
+        try:
+            tpf_ok, tpf_reason, peak.diff_image, peak.aperture = _tpf_call(
+                host, host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur, known_transits=peak.companion_known_transits
             )
         except TypeError:
             tpf_ok, tpf_reason, peak.diff_image, peak.aperture = host.tpf_check(host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur)
     else:
-        tpf_ok, tpf_reason, peak.diff_image, peak.aperture = host.tpf_check(host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur)
+        tpf_ok, tpf_reason, peak.diff_image, peak.aperture = _tpf_call(host, host.tic_id, host.last_sector, peak.best_p, peak.best_t0, peak.best_dur)
+    _ext_tel = getattr(peak, 'ext_telemetry', peak.base_telemetry)
     if tpf_ok is None:
         if host.downstream_unavailable(peak):
             return NEXT_RANK
         # ARGON_DECISIONS item 29.2: the TPF could not be read, so no pixel test ran; every rank of the
         # sector reads the same file, so the host ends ERROR.
         host.note_gate('TPF', 'MISSING_INPUT', reason=str(tpf_reason))
-        return host.end_host(peak, "ERROR", f"ERROR {peak.ext_telemetry}: {tpf_reason} (no pixel test ran)")
+        if RC2_RECORD_ALL_GATES:
+            if host.deferred_rejection is None and host.deferred_host_end is None:
+                host.deferred_host_end = ("ERROR", f"ERROR {_ext_tel}: {tpf_reason} (no pixel test ran)", copy.deepcopy(host.peak_evidence))
+            return None
+        return host.end_host(peak, "ERROR", f"ERROR {_ext_tel}: {tpf_reason} (no pixel test ran)")
     if tpf_ok is False and tpf_reason == TPF_UNAVAILABLE_REASON:
         if host.downstream_unavailable(peak):
             return NEXT_RANK
@@ -3905,33 +5394,41 @@ def _peak_pixel_gate(host, peak):
         # it is not retryable, so the host goes to the scanned history.
         host.note_gate('TPF', 'MISSING_INPUT', reason=str(tpf_reason), state=INCOMPLETE_TPF_UNAVAILABLE)
         host.peak_evidence['cause'] = INCOMPLETE_TPF_UNAVAILABLE
-        host.reject(peak, INCOMPLETE_TPF_UNAVAILABLE, f"{INCOMPLETE_TPF_UNAVAILABLE} {peak.ext_telemetry}: {tpf_reason} for sector {host.last_sector} (no pixel test ran)", defer=False)
-        return NEXT_RANK
+        if host.reject(peak, INCOMPLETE_TPF_UNAVAILABLE, f"{INCOMPLETE_TPF_UNAVAILABLE} {_ext_tel}: {tpf_reason} for sector {host.last_sector} (no pixel test ran)", defer=True):
+            return NEXT_RANK
+        return None
     if tpf_ok and str(tpf_reason).startswith('REVIEW_'):
         peak.vet_holds.append(str(tpf_reason))
     peak.tpf_spatial_pass = bool(tpf_ok) and not str(tpf_reason).startswith('REVIEW_')  # item 34.1
-    host.note_gate('TPF', ('HOLD' if str(tpf_reason).startswith('REVIEW_') else 'PASS') if tpf_ok else ('MISSING_INPUT' if peak.diff_image is None else 'REJECT'), reason=str(tpf_reason))
+    _tpf_gate_status = (
+        'NOT_EVALUATED' if str(tpf_reason).startswith('REVIEW_TPF_NOT_EVALUATED')
+        else (('HOLD' if str(tpf_reason).startswith('REVIEW_') else 'PASS') if tpf_ok else ('MISSING_INPUT' if peak.diff_image is None else 'REJECT'))
+    )
+    host.note_gate('TPF', _tpf_gate_status, reason=str(tpf_reason))
     if not tpf_ok:
-        if host.reject(peak, "REJECT_TPF_PIXEL", f"REJECT {peak.ext_telemetry}: {tpf_reason}"):
+        if host.reject(peak, "REJECT_TPF_PIXEL", f"REJECT {_ext_tel}: {tpf_reason}"):
             return NEXT_RANK
 
 
 def _peak_archival_gate(host, peak):
     """Filter 7: multi-epoch archival verification and its diagnostics."""
     # Filter 7: Multi-Epoch Archival Verification across prior TESS sectors (SCI-09: carry companion known_transits mask)
+    _ax = {'exclude_sectors': host.joint_sectors} if host.joint_sectors else {}
+    if _ax and getattr(host, 'sector_id_bls', None) is not None:
+        _ax['sector_id'] = host.sector_id_bls
     if peak.companion_known_transits:
         try:
             arch_ok, arch_status, peak.arch_info = host.archival_check(
                 host.tic_id, host.last_sector, peak.t_curr_eval, peak.flat_f, peak.flat_ferr, peak.best_p, peak.best_t0, peak.best_dur, peak.depth_ppm, peak.sde,
-                known_transits=peak.companion_known_transits,
+                known_transits=peak.companion_known_transits, **_ax,
             )
         except TypeError:
             arch_ok, arch_status, peak.arch_info = host.archival_check(
-                host.tic_id, host.last_sector, peak.t_curr_eval, peak.flat_f, peak.flat_ferr, peak.best_p, peak.best_t0, peak.best_dur, peak.depth_ppm, peak.sde
+                host.tic_id, host.last_sector, peak.t_curr_eval, peak.flat_f, peak.flat_ferr, peak.best_p, peak.best_t0, peak.best_dur, peak.depth_ppm, peak.sde, **_ax
             )
     else:
         arch_ok, arch_status, peak.arch_info = host.archival_check(
-            host.tic_id, host.last_sector, peak.t_curr_eval, peak.flat_f, peak.flat_ferr, peak.best_p, peak.best_t0, peak.best_dur, peak.depth_ppm, peak.sde
+            host.tic_id, host.last_sector, peak.t_curr_eval, peak.flat_f, peak.flat_ferr, peak.best_p, peak.best_t0, peak.best_dur, peak.depth_ppm, peak.sde, **_ax
         )
     peak.arch_display_status = str(arch_status).replace(
         "Confirmed_in_Sectors_", "Archival_match_in_Sectors_"
@@ -3968,7 +5465,9 @@ def _peak_archival_gate(host, peak):
     if peak.arch_info.get("archival_failure_state"):
         target_diag["archival_failure_state"] = peak.arch_info["archival_failure_state"]  # item 31.6, S3.1 P2-2
     target_diag["vr"] = _evidence_safe(peak.arch_info.get("vr"))
-    if host.deferred_rejection is None:
+    if 'V93_REDNOISE_VETTING' in host.switches and 'v93_block_noise' in peak.arch_info:
+        target_diag['v93_block_noise'] = _evidence_safe(peak.arch_info['v93_block_noise'])
+    if host.deferred_rejection is None and host.deferred_host_end is None:
         record_archival_diagnostic(target_diag)
         host.attempt_diagnostics.append(target_diag)
 
@@ -3977,19 +5476,29 @@ def _peak_archival_gate(host, peak):
     if arch_ok is None:
         if host.downstream_unavailable(peak):
             return NEXT_RANK
+        if host.deferred_host_end is not None:
+            arch_state = peak.arch_info.get("archival_failure_state") or "ERROR"
+            host.note_gate('ARCHIVAL', 'MISSING_INPUT', reason=str(arch_status), failure_state=arch_state)
+            return None
         # ARGON_DECISIONS item 31.6: archival evidence not obtained (INCOMPLETE_ARCHIVAL_UNAVAILABLE) or the
         # evaluation raised (ERROR). Every rank uses the same archival query and products, so the host ends here.
         arch_state = peak.arch_info.get("archival_failure_state") or "ERROR"
         host.note_gate('ARCHIVAL', 'MISSING_INPUT', reason=str(arch_status), failure_state=arch_state)
-        return host.end_host(peak, arch_state, f"{arch_state} {peak.ext_telemetry}: {arch_status}")
+        _ext_tel = getattr(peak, 'ext_telemetry', peak.base_telemetry)
+        return host.end_host(peak, arch_state, f"{arch_state} {_ext_tel}: {arch_status}")
     host.note_gate('ARCHIVAL', ('HOLD' if str(arch_status).startswith('REVIEW_') else 'PASS') if arch_ok else 'REJECT', reason=str(arch_status))
     # ARGON_DECISIONS item 38: an archival secondary scan that ran but could not test the orbit (SCI-04 record
     # secondary_not_evaluated_reason) caps a passing peak at REVIEW, like the discovery scan.
+    peak.single_grey = ('V93_SINGLE_SECTOR_GREY_REVIEW' in host.switches and bool(arch_ok)
+                        and single_sector_grey_zone(peak.sde, str(arch_status)))
+    if peak.single_grey:
+        host.note_gate('SINGLE_SECTOR_GREY_ZONE', 'HOLD', sde=peak.sde, low=SINGLE_SECTOR_GREY_LOW, high=SINGLE_SECTOR_GREY_HIGH)
     peak.arch_sec_nev = bool(arch_ok) and bool((peak.arch_info.get("vr") or {}).get("secondary_not_evaluated_reason"))
     if peak.arch_sec_nev:
         host.peak_evidence.setdefault('evidence_holds', []).append("HOLD_ARCHIVAL_SECONDARY_NOT_EVALUATED")
     if not arch_ok:
-        if host.reject(peak, "REJECT_ARCHIVAL", f"REJECT {peak.ext_telemetry}: {arch_status}"):
+        _ext_tel = getattr(peak, 'ext_telemetry', peak.base_telemetry)
+        if host.reject(peak, "REJECT_ARCHIVAL", f"REJECT {_ext_tel}: {arch_status}"):
             return NEXT_RANK
 
     if host.rc2_trace is not None:
@@ -3997,7 +5506,7 @@ def _peak_archival_gate(host, peak):
             odd_even_status=host.peak_evidence['odd_even_status'], odd_even_reason=peak.odd_even_result.reason,
             odd_even_diagnostics=_evidence_safe(peak.odd_even_result.diagnostics),
             vetting_holds=list(peak.vet_holds),
-            review_caps=review_caps(bool(peak.sec_nev), peak.arch_sec_nev, peak.centroid_state, peak.tpf_spatial_pass),
+            review_caps=review_caps(bool(peak.sec_nev), peak.arch_sec_nev, peak.centroid_state, peak.tpf_spatial_pass, peak.single_grey),
             links={str(p['peak_rank']): review_event_link(p, peak.best_p, peak.best_t0, peak.best_dur, peak.t_curr_eval)
                    for p in host.rc2_traces}, complete=True,
             archival_coverage_shortfall=bool(peak.arch_info.get('n_archival_in_transit', 5) < 5),
@@ -4005,7 +5514,14 @@ def _peak_archival_gate(host, peak):
 
 
 def _peak_disposition(host, peak):
-    """Disposition of a peak that passed the gates: deferred rejection, holds, links and review caps."""
+    """Disposition of a peak that passed the gates: deferred host-end, deferred rejection, holds, links and review caps."""
+    if host.deferred_host_end is not None:
+        status, msg, original = host.deferred_host_end
+        host.vetting_diagnostics[:] = [p for p in host.vetting_diagnostics if p['peak_rank'] != peak.rank]
+        host.peak_evidence = original
+        if original is not None:
+            host.vetting_diagnostics.append(original)
+        return host.end_host(peak, status, msg, final=True)
     if host.deferred_rejection is not None:
         # Only legacy evidence enters the rank logic; downstream metrics stay in the sidecar.
         host.restore_rejection(peak)
@@ -4071,7 +5587,7 @@ def _peak_disposition(host, peak):
         return NEXT_RANK
     # Review caps, one mechanism: item 34.1 (no usable centroid data and no passed downstream spatial check) and
     # item 38 (discovery or archival secondary scan NOT_EVALUATED). A capped peak is REVIEW, never CANDIDATE.
-    _caps = review_caps(bool(peak.sec_nev), peak.arch_sec_nev, peak.centroid_state, peak.tpf_spatial_pass)
+    _caps = review_caps(bool(peak.sec_nev), peak.arch_sec_nev, peak.centroid_state, peak.tpf_spatial_pass, peak.single_grey)
     if _caps:
         if host.peak_evidence is not None:
             host.peak_evidence['disposition'] = 'REVIEW'
@@ -4083,9 +5599,10 @@ def _peak_disposition(host, peak):
     if host.peak_evidence is not None:
         host.peak_evidence['disposition'] = 'CANDIDATE'
         host.peak_evidence['cause'] = 'ALL_REQUIRED_GATES_PASSED'
-    # S3.3 all-ranks (Cp-AR, item 26.1): evaluation continues after the first CANDIDATE. A later peak whose
-    # events link (frozen review_event_link, unmasked BLS times) to an earlier CANDIDATE peak is REVIEW. A later
-    # unlinked peak keeps CANDIDATE evidence only: the host status, record and plot stay the first CANDIDATE's.
+    # S3.3 all-ranks (Cp-AR, item 26.1) + Audit #6 multi-planet preservation: evaluation continues after the first
+    # CANDIDATE. A later peak whose events link (frozen review_event_link, unmasked BLS times) to an earlier CANDIDATE
+    # peak is REVIEW. A later independent (unlinked) CANDIDATE peak proceeds to _peak_candidate so multi-planet systems
+    # preserve every distinct candidate record and vetting plot while keeping the first candidate as the primary tuple entry.
     _ar_link = None
     for stronger in host.vetting_diagnostics:
         if stronger is host.peak_evidence or stronger.get('peak_rank', peak.rank) >= peak.rank or stronger.get('disposition') != 'CANDIDATE':
@@ -4098,7 +5615,7 @@ def _peak_disposition(host, peak):
                 host.peak_evidence['review_event_link'] = _ar_link
                 host.peak_evidence['linked_candidate_rank'] = stronger.get('peak_rank')
             break
-    if _ar_link is not None or host.ar_first_candidate is not None:
+    if _ar_link is not None:
         host.ar_rank_exit(peak.rank, peak.best_p, peak.sde, None, 'continue', host.peak_evidence)  # S3.3 all-ranks journal
         return NEXT_RANK
 
@@ -4147,35 +5664,66 @@ def _peak_candidate(host, peak):
     arch_secs_str = peak.arch_info.get("archival_sectors_str", "None")
 
     # Generate English Vetting Summary Plot
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    import textwrap
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10.5), constrained_layout=True)
+
+    toi_title_suffix = " [TOI Sibling Search]" if host.is_toi_host else ""
+    fig.suptitle(
+        f"TIC {host.tic_id}{toi_title_suffix} — Sector {host.last_sector} | Peak #{peak.rank}: P = {selected_p:.5f} d",
+        fontsize=13,
+        fontweight="bold",
+    )
 
     axes[0, 0].plot(host.periods, host.sde_arr, color="black", lw=0.8)
     axes[0, 0].axvline(peak.best_p, color="red", linestyle="--", label=f"Peak #{peak.rank}: P = {selected_p:.5f} d")
-    axes[0, 0].axhline(6.0, color="gray", linestyle=":", label="SDE = 6.0")
+    axes[0, 0].axhline(host.sde_min, color="gray", linestyle=":", label=f"SDE gate = {host.sde_min:g}")
     axes[0, 0].set_xlabel("Trial Period (days)")
     axes[0, 0].set_ylabel("Kovács Whitened SDE")
-    toi_title_suffix = " [TOI Sibling Search]" if host.is_toi_host else ""
-    axes[0, 0].set_title(f"BLS Whitened SDE: TIC {host.tic_id}{toi_title_suffix} (SDE = {peak.sde:.1f}, N_transits = {peak.unique_transits})")
-    axes[0, 0].legend(loc="upper right")
+    axes[0, 0].set_title(
+        f"BLS Whitened SDE\nSDE = {peak.sde:.1f} | N_transits = {peak.unique_transits}",
+        fontsize=10.5,
+        pad=8,
+    )
+    axes[0, 0].legend(loc="upper right", fontsize=9)
 
     axes[0, 1].scatter(peak.phase[peak.vis], peak.flat_f[peak.vis], s=2, color="gray", alpha=0.35, label=f"Sector {host.last_sector} (2-min)")
     axes[0, 1].plot(peak.bin_centers, peak.bin_means, color="red", lw=2, label=f"Sector {host.last_sector} Binned")
     if peak.arch_info.get("arch_bin_centers") is not None:
+        arch_sec_list = [s.strip() for s in str(arch_secs_str).split(",") if s.strip()]
+        arch_leg = arch_secs_str if len(arch_sec_list) <= 6 else f"{len(arch_sec_list)} sectors"
         axes[0, 1].plot(
             peak.arch_info["arch_bin_centers"],
             peak.arch_info["arch_bin_means"],
             color="dodgerblue",
             linestyle="--",
             lw=1.8,
-            label=f"Archival ({arch_secs_str}) Binned"
+            label=f"Archival ({arch_leg}) Binned",
         )
     axes[0, 1].set_xlim(-peak.win_phase, peak.win_phase)
+    depth_frac = max(float(peak.depth_ppm) * 1e-6, 2e-4) if np.isfinite(peak.depth_ppm) else 1e-3
+    bin_vals = [float(v) for v in np.asarray(peak.bin_means, dtype=float) if np.isfinite(v)]
+    if peak.arch_info.get("arch_bin_means") is not None:
+        bin_vals.extend(float(v) for v in np.asarray(peak.arch_info["arch_bin_means"], dtype=float) if np.isfinite(v))
+    if bin_vals:
+        y_lo = min(1.0 - 2.2 * depth_frac, min(bin_vals) - 0.6 * depth_frac)
+        y_hi = max(1.0 + 1.4 * depth_frac, max(bin_vals) + 0.6 * depth_frac)
+        axes[0, 1].set_ylim(y_lo, y_hi)
     axes[0, 1].set_xlabel("Phase (days from mid-transit)")
     axes[0, 1].set_ylabel("Normalized Flux")
-    axes[0, 1].set_title(
-        f"Phase-Folded Transit: Rp = {peak.r_planet_earth:.2f} R_Earth | Depth = {peak.depth_ppm:.0f} ppm | {peak.arch_display_status}"
+    arch_status_wrapped = textwrap.fill(
+        str(peak.arch_display_status or "").replace("_", " ").replace(",", ", "),
+        width=66,
+        break_long_words=True,
+        break_on_hyphens=False,
+        max_lines=2,
+        placeholder="...",
     )
-    axes[0, 1].legend(loc="lower right")
+    axes[0, 1].set_title(
+        f"Phase-Folded Transit: Rp = {peak.r_planet_earth:.2f} R_Earth | Depth = {peak.depth_ppm:.0f} ppm\n{arch_status_wrapped}",
+        fontsize=10.5,
+        pad=8,
+    )
+    axes[0, 1].legend(loc="lower right", fontsize=9)
 
     axes[1, 0].scatter(peak.phase[peak.vis], peak.dx_curr_eval[peak.vis] * 21.0, s=2, alpha=0.35, label="dX (arcsec)")
     axes[1, 0].scatter(peak.phase[peak.vis], peak.dy_curr_eval[peak.vis] * 21.0, s=2, alpha=0.35, label="dY (arcsec)")
@@ -4184,32 +5732,43 @@ def _peak_candidate(host, peak):
     axes[1, 0].set_ylim(-5, 5)
     axes[1, 0].set_xlabel("Phase (days)")
     axes[1, 0].set_ylabel("Centroid Offset (arcsec)")
-    axes[1, 0].set_title(
-        f"Centroid Stability: Shift = {peak.shift_arcsec:.3f} arcsec | Odd/Even = {peak.odd_even_sigma:.2f} reference Z (experimental, uncalibrated) | RUWE = {peak.ruwe:.2f}"
-    )
     if peak.odd_even_not_testable:
-        axes[1, 0].set_title("Odd/Even = NOT_TESTABLE (n_odd={}, n_even={})".format(
-            peak.odd_even_result.diagnostics['n_odd'], peak.odd_even_result.diagnostics['n_even']))
-    axes[1, 0].legend(loc="upper right")
+        oe_line = "Odd/Even = NOT_TESTABLE (n_odd={}, n_even={})".format(
+            peak.odd_even_result.diagnostics['n_odd'], peak.odd_even_result.diagnostics['n_even']
+        )
+    else:
+        oe_line = f"Odd/Even = {peak.odd_even_sigma:.2f} reference Z (experimental, uncalibrated)"
+    axes[1, 0].set_title(
+        f"Centroid Stability: Shift = {peak.shift_arcsec:.3f} arcsec | RUWE = {peak.ruwe:.2f}\n{oe_line}",
+        fontsize=10.5,
+        pad=8,
+    )
+    axes[1, 0].legend(loc="upper right", fontsize=9)
 
-    im = axes[1, 1].imshow(peak.diff_image, origin="lower", cmap="viridis")
-    plt.colorbar(im, ax=axes[1, 1], label="Flux Deficit (e-/s)")
-    for i in range(peak.aperture.shape[0]):
-        for j in range(peak.aperture.shape[1]):
-            if peak.aperture[i, j]:
-                rect = plt.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, edgecolor="red", linewidth=1.5)
-                axes[1, 1].add_patch(rect)
+    if peak.diff_image is None or peak.aperture is None:      # REVIEW_TPF_NOT_EVALUATED (item 57.3): no pixel map exists
+        axes[1, 1].text(0.5, 0.5, "TPF not evaluated", ha="center", va="center", transform=axes[1, 1].transAxes)
+    else:
+        im = axes[1, 1].imshow(peak.diff_image, origin="lower", cmap="viridis")
+        plt.colorbar(im, ax=axes[1, 1], label="Flux Deficit (e-/s)")
+        for i in range(peak.aperture.shape[0]):
+            for j in range(peak.aperture.shape[1]):
+                if peak.aperture[i, j]:
+                    rect = plt.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, edgecolor="red", linewidth=1.5)
+                    axes[1, 1].add_patch(rect)
     axes[1, 1].set_xlabel("Pixel Column")
     axes[1, 1].set_ylabel("Pixel Row")
     axes[1, 1].set_title(
-        f"Difference Image Localization Diagnostic (not independent verification; Sector {host.last_sector}, CROWDSAP={host.crowdsap:.2f})"
+        f"Difference Image Localization (Sector {host.last_sector}, CROWDSAP = {host.crowdsap:.2f})\n"
+        f"(diagnostic, not independent verification)",
+        fontsize=10.5,
+        pad=8,
     )
 
-    plt.tight_layout()
     run_suffix = f"_{CURRENT_RUN_ID}" if CURRENT_RUN_ID else ""
-    plot_filename = f"candidate_TIC_{host.tic_id}_s{host.last_sector}{run_suffix}.png"
+    rank_suffix = f"_p{peak.rank}" if host.ar_first_candidate is not None else ""
+    plot_filename = f"candidate_TIC_{host.tic_id}_s{host.last_sector}{rank_suffix}{run_suffix}.png"
     plot_path = os.path.join(OUTPUT_DIR, plot_filename)
-    plt.savefig(plot_path, dpi=150)
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight", pad_inches=0.2)
     plt.close(fig)
 
     cand_data = {
@@ -4301,7 +5860,9 @@ def _peak_candidate(host, peak):
         f"{cand_tag} FOUND (Peak #{peak.rank})! P={selected_p:.5f} d | N={peak.unique_transits} | Depth={peak.depth_ppm:.0f} ppm | "
         f"Rp={peak.r_planet_earth:.2f} R_E | SDE={peak.sde:.1f} | Archival={peak.arch_display_status} ({trials_str})"
     )
-    host.ar_first_candidate = (msg, cand_data)
+    host.ar_candidates.append((msg, cand_data))
+    if host.ar_first_candidate is None:
+        host.ar_first_candidate = (msg, cand_data)
     host.ar_rank_exit(peak.rank, peak.best_p, peak.sde, None, 'continue', host.peak_evidence)  # S3.3 all-ranks journal
     return NEXT_RANK
 
@@ -4314,6 +5875,7 @@ def _evaluate_peak(host, rank_idx, peak_idx):
     """The gate cascade on one BLS peak. Returns NEXT_RANK, STOP_RANKS or the host's final AnalysisResult."""
     host.peak_evidence = None
     host.deferred_rejection = None
+    host.deferred_host_end = None
     host.rc2_trace = (dict(rank=rank_idx, switches=sorted(host.switches), gates=[],
                            run_id=host.run_id, attempt_id=host.attempt_id, tic_id=str(host.tic_id))
                       if RC2_RECORD_ALL_GATES else None)
@@ -4394,6 +5956,40 @@ def _analyze_single_target_impl(
         return host.make_res(tic_id, "ERROR", f"ERROR: {e}", None)
 
 
+def _merge_candidate_records(existing_candidates: list, new_candidates: list, period_tol: float = 0.02) -> list:
+    """Merge new candidate dicts into existing list using the shared signal-identity predicate (R3-07).
+
+    Delegates directly to `candidate_membership.is_same_signal_ephemeris` so Tier-1 merge and
+    downstream membership/deduplication share one symmetric period + duration + epoch rule.
+    """
+    import candidate_membership as _cm
+
+    merged = list(existing_candidates)
+    for new_c in new_candidates:
+        if not isinstance(new_c, dict):
+            continue
+        new_tid = str(new_c.get("tic_id", "")).strip().lstrip("0")
+        kept = []
+        for old_c in merged:
+            old_tid = str(old_c.get("tic_id", "")).strip().lstrip("0")
+            if old_tid != new_tid:
+                kept.append(old_c)
+                continue
+            if _cm.is_same_signal_ephemeris(
+                old_c,
+                new_c,
+                period_cols=("period_days",),
+                t0_cols=("t0_btjd",),
+                dur_cols=("duration_hours",),
+                rel_period_tol=period_tol,
+            ):
+                continue  # same planet on same TIC -> replace with newer record
+            kept.append(old_c)
+        kept.append(new_c)
+        merged = kept
+    return merged
+
+
 def save_candidates_to_report(report_path: str, candidate_records: list):
     """
     Saves candidate records to report_path using atomic replacement to prevent file corruption.
@@ -4446,7 +6042,7 @@ def init_aldebaran_bound_run(
 ) -> ri.BoundRun:
     """Initialize or verify bound resume identity for the Aldebaran Tier-1 main loop."""
     here_dir = os.path.dirname(os.path.abspath(__file__))
-    code_files = ri.resolve_code_files(
+    explicit_files = ri.resolve_code_files(
         here_dir,
         (
             "aldebaran.py",
@@ -4459,6 +6055,8 @@ def init_aldebaran_bound_run(
             "decision_ledger.py",
         ),
     )
+    discovered_files = ri.discover_local_code_dependencies(here_dir, ["aldebaran.py"])
+    code_files = sorted(set(explicit_files) | set(discovered_files))
     record_path = os.path.join(output_dir, f"run_identity_{run_id}.json")
     return ri.BoundRun.open_or_resume(
         record_path,
@@ -4470,11 +6068,24 @@ def init_aldebaran_bound_run(
             "max_workers": int(MAX_WORKERS),
             "max_targets": int(MAX_TARGETS),
             "preferred_sectors": list(PREFERRED_SECTORS),
+            "rc2_switches": sorted(RC2_SWITCHES),
+            "rc2_record_all_gates": bool(RC2_RECORD_ALL_GATES),
+            "v93_gaia_cache_path": V93_GAIA_CACHE_PATH,
+            "v93_gaia_cache_sha256": V93_GAIA_CACHE_SHA256,
+            "v93_single_sde_threshold": V93_SINGLE_SDE_THRESHOLD,
+            "v93_multisector_sde_threshold": V93_MULTISECTOR_SDE_THRESHOLD,
+            "v93_joint_max_sectors": int(V93_JOINT_MAX_SECTORS),
+            "v93_joint_max_span_days": float(V93_JOINT_MAX_SPAN_DAYS),
+            "v93_search_window_days": float(V93_SEARCH_WINDOW_DAYS),
         },
         input_spec={
             "active_sector": active_sector,
             "priority_tics": list(PRIORITY_TICS),
             "max_targets": int(MAX_TARGETS),
+            "n_targets": int(len(targets)),
+            "target_list_sha256": hashlib.sha256(
+                "\n".join(sorted({str(t).strip().lstrip("0") for t in targets if str(t).strip().lstrip("0")})).encode("utf-8")
+            ).hexdigest(),
         },
         repo_dir=here_dir,
         resume=True,
@@ -4496,7 +6107,7 @@ def sync_aldebaran_mast_products(bound_run: ri.BoundRun, output_dir: str, run_id
         if str(rec.get("run_id")) != str(run_id):
             continue
         p = rec["path"]
-        if not os.path.isfile(p):
+        if not os.path.isfile(p) and not AUTO_PURGE_CACHE:
             raise ri.RunIdentityError(
                 f"MAST_PRODUCT_MISSING: MAST product '{p}' referenced in '{fname}' is missing"
             )
@@ -4505,6 +6116,8 @@ def sync_aldebaran_mast_products(bound_run: ri.BoundRun, output_dir: str, run_id
             tic_id=rec.get("tic_id"),
             product_type="MAST_FITS",
             expected_sha256=rec["sha256"],
+            size_bytes=rec.get("size_bytes"),
+            allow_purged=bool(AUTO_PURGE_CACHE),
             save=False,
         )
         changed = True
@@ -4567,7 +6180,24 @@ if __name__ == "__main__":
         has_prior_outputs = bool(candidates) or (
             os.path.isfile(history_path) and os.path.getsize(history_path) > 0
         )
-        active_sector, targets = select_latest_sector_and_targets(sector_list=PREFERRED_SECTORS, limit=MAX_TARGETS)
+        target_queue_file = os.environ.get("ALDEBARAN_TARGET_LIST_FILE", "").strip()
+        if target_queue_file:
+            q_payload = json.loads(open(target_queue_file, "r", encoding="utf-8").read())
+            active_sector = int(q_payload["sector"])
+            if active_sector in PROTECTED_SECTORS:
+                raise ValueError(
+                    f"PROTECTED_SECTOR_FORBIDDEN: bound target queue sector {active_sector} is protected "
+                    f"(PROTECTED_SECTORS={sorted(PROTECTED_SECTORS)})"
+                )
+            targets = [str(t).strip().lstrip("0") for t in (q_payload.get("targets") or []) if str(t).strip()]
+            expected_sha = q_payload.get("target_list_sha256")
+            if expected_sha:
+                got_sha = hashlib.sha256("\n".join(sorted(set(targets))).encode("utf-8")).hexdigest()
+                if got_sha != expected_sha:
+                    raise ValueError(f"TARGET_QUEUE_HASH_MISMATCH: expected {expected_sha}, got {got_sha}")
+            write_log(f"[Queue] Loaded bound target queue ({len(targets)} targets, Sector {active_sector}) from '{target_queue_file}'.")
+        else:
+            active_sector, targets = select_latest_sector_and_targets(sector_list=PREFERRED_SECTORS, limit=MAX_TARGETS)
         bound_run = init_aldebaran_bound_run(
             OUTPUT_DIR,
             CURRENT_RUN_ID,
@@ -4637,17 +6267,20 @@ if __name__ == "__main__":
                 tic_id, code, status_msg, cand_dict = res_tuple
             else:
                 tic_id = future_to_tic[future]
-                tic_id, code, status_msg, cand_dict = future.result()
+                res_tuple = future.result()
+                tic_id, code, status_msg, cand_dict = res_tuple
             stats_counter[code] = stats_counter.get(code, 0) + 1
 
             if not record_target_history(tic_id, code):
                 write_event(f"{code} [{completed}/{total}] [TIC {tic_id}]: {status_msg}")
 
             if cand_dict is not None:
-                write_log(f"\n>>> [{completed}/{total}] [TIC {tic_id}] {status_msg} <<<\n")
+                all_cands = [cand_dict] + list(getattr(res_tuple, "extra_candidates", []) or [])
+                write_log(f"\n>>> [{completed}/{total}] [TIC {tic_id}] {status_msg}"
+                          + (f" (+{len(all_cands) - 1} additional independent planet(s))" if len(all_cands) > 1 else "")
+                          + " <<<\n")
                 write_event(f"CANDIDATE FOUND [{completed}/{total}] [TIC {tic_id}]: {status_msg}")
-                candidates = [c for c in candidates if str(c.get("tic_id")) != str(tic_id)]
-                candidates.append(cand_dict)
+                candidates = _merge_candidate_records(candidates, all_cands)
                 save_candidates_to_report(REPORT_FILE, candidates)
             else:
                 write_log(f"[{completed}/{total}] [TIC {tic_id}] {status_msg}")

@@ -13,6 +13,7 @@ Architecture:
 """
 
 import os
+import candidate_membership as cm
 from depth_contract import photometric_depth, geometric_radius, validate_observables, check_output_schema, DEPTH_SCHEMA
 import sys
 import ssl
@@ -125,12 +126,13 @@ def run_stage_3a_filter(
     if not os.path.exists(tier1_csv):
         raise FileNotFoundError(f"Tier-1 report '{tier1_csv}' not found.")
 
-    df_t1 = pd.read_csv(tier1_csv)
-    df_t1["tic_id"] = df_t1["tic_id"].astype(str).str.strip()
-    df_t1 = df_t1.drop_duplicates(subset=["tic_id"], keep="first")
+    df_t1_raw = pd.read_csv(tier1_csv)
+    df_t1, df_t1_blocked = cm.filter_valid_tier1(df_t1_raw, keep="first")
+    if len(df_t1_blocked) > 0:
+        print(f"[Stage 3A] Filtered {len(df_t1_blocked)} REVIEW/non-candidate row(s) from Tier-1 report.")
 
     if len(df_t1) == 0:
-        print("[Stage 3A] Tier-1 candidate report is empty (0 candidates). Skipping Stage 3A filtering.")
+        print("[Stage 3A] Tier-1 candidate report is empty (0 valid candidates). Skipping Stage 3A filtering.")
         empty_survivors = pd.DataFrame(columns=[
             "tic_id", "corr_risk", "period_d", "rp_e", "dur_ratio", "contam_pct", "neb_count", "sectors_stitched"
         ])
@@ -142,10 +144,19 @@ def run_stage_3a_filter(
             f"Stage 3A requires verified Tier-2 score provenance."
         )
 
-    df_t2 = pd.read_csv(tier2_csv)
-    df_t2["tic_id"] = df_t2["tic_id"].astype(str).str.strip()
-    df_t2 = df_t2.drop_duplicates(subset=["tic_id"], keep="first")
-    df_merged = pd.merge(df_t2, df_t1, on="tic_id", how="left", suffixes=("", "_t1"))
+    df_t2_raw = pd.read_csv(tier2_csv)
+    df_t2, df_t2_dropped = cm.match_tier2_to_valid_tier1(
+        df_t1, df_t2_raw, keep="first", filter_t2_review_only_disposition=True
+    )
+    if len(df_t2_dropped) > 0:
+        print(f"[Stage 3A] Dropped {len(df_t2_dropped)} stale/non-candidate Tier-2 row(s) absent from valid Tier-1 set.")
+    if len(df_t2) == 0:
+        print("[Stage 3A] No Tier-2 dossiers matched valid Tier-1 candidates (0 survivors).")
+        empty_survivors = pd.DataFrame(columns=[
+            "tic_id", "corr_risk", "period_d", "rp_e", "dur_ratio", "contam_pct", "neb_count", "sectors_stitched"
+        ])
+        return empty_survivors, pd.DataFrame()
+    df_merged = cm.merge_tier1_and_tier2(df_t2, df_t1, left_is_tier2=True, how="left", suffixes=("", "_t1"))
     print(f"[Stage 3A] Loaded {len(df_t2)} Tier-2 Pleiades dossiers matched against {len(df_t1)} Tier-1 candidates.")
 
     # Fallback mappings for critical columns
@@ -336,15 +347,21 @@ def run_stage_3a_filter(
                     f"top-level sec_eclipse_phase={top_phase} vs ledger phase={canonical_phase} (expected {rounded_expected_phase})."
                 )
         sec_pass_val = not bool(sec_meta["penalty_applied"])
+        sec_not_eval_reason = cm.clean_field_text(row.get("secondary_not_evaluated_reason"))
+        sec_eval_pass_val = (sec_not_eval_reason == "")
 
         return {
             "sec_pass": sec_pass_val,
+            "sec_eval_pass": sec_eval_pass_val,
+            "sec_not_eval_reason": sec_not_eval_reason,
             "is_known_eb": is_known_eb_val,
             "is_gaia_nss": is_gaia_nss_val,
         }
 
     gate_contract_res = df_merged.apply(_validate_gate_contract_and_sec, axis=1)
     sec_pass = gate_contract_res.apply(lambda r: r["sec_pass"])
+    sec_eval_pass = gate_contract_res.apply(lambda r: r["sec_eval_pass"])
+    sec_not_eval_reasons = gate_contract_res.apply(lambda r: r["sec_not_eval_reason"])
     is_known_eb = gate_contract_res.apply(lambda r: r["is_known_eb"])
     is_gaia_nss = gate_contract_res.apply(lambda r: r["is_gaia_nss"])
 
@@ -352,11 +369,11 @@ def run_stage_3a_filter(
     df_merged["is_known_tess_eb"] = is_known_eb
     df_merged["is_gaia_nss"] = is_gaia_nss
 
-    # 5-Rule Gate Conditions on validated physical and catalog quantities:
+    # 5-Rule Gate Conditions (+ independent secondary-evaluation completeness guard, Q59.4 / P1-09):
     # 1. No Gaia NSS binary & not known TESS EB
-    # 2. Secondary eclipse significance from canonical validated ledger (sec_pass computed above)
-    # 3. Kinematic duration self-consistency
-    dur_pass = (df_merged["dur_ratio"] >= 0.55) & (df_merged["dur_ratio"] <= 1.35)
+    # 2. Secondary eclipse was evaluated AND passed canonical validated ledger (sec_eval_pass & sec_pass)
+    # 3. Kinematic duration self-consistency (synced with Pleiades & vps_contract: [0.35, 1.38])
+    dur_pass = (df_merged["dur_ratio"] >= 0.35) & (df_merged["dur_ratio"] <= 1.38)
 
     # 4. Stellar environment: dilution & nearby EBs
     env_pass = (df_merged["neb_count"] <= max_neb_neighbors) & (df_merged["contam_pct"] <= max_flux_contam_pct)
@@ -364,10 +381,21 @@ def run_stage_3a_filter(
     # 5. Uncalibrated heuristic VPS threshold (Gate <= max_corr_risk, default <= 25.0; not a probability)
     risk_pass = df_merged["corr_risk"] <= max_corr_risk
 
-    gate_mask = (~is_gaia_nss) & (~is_known_eb) & sec_pass & dur_pass & env_pass & risk_pass
+    gate_mask = (~is_gaia_nss) & (~is_known_eb) & sec_eval_pass & sec_pass & dur_pass & env_pass & risk_pass
 
     df_survivors = df_merged[gate_mask].sort_values(by="corr_risk").reset_index(drop=True)
-    df_rejected = df_merged[~gate_mask].copy().reset_index(drop=True)
+    df_rejected = df_merged[~gate_mask].copy()
+    sec_un_mask = ~sec_eval_pass.loc[df_rejected.index]
+    if sec_un_mask.any():
+        if "stage_3a_status" not in df_rejected.columns:
+            df_rejected["stage_3a_status"] = None
+        if "stage_3a_reason" not in df_rejected.columns:
+            df_rejected["stage_3a_reason"] = None
+        df_rejected.loc[sec_un_mask, "stage_3a_status"] = "REVIEW_SECONDARY_NOT_EVALUATED"
+        df_rejected.loc[sec_un_mask, "stage_3a_reason"] = sec_not_eval_reasons.loc[df_rejected.index[sec_un_mask]].map(
+            lambda r: f"Pleiades secondary eclipse not evaluated ({r})"
+        )
+    df_rejected = df_rejected.reset_index(drop=True)
     if len(df_fit_failed):
         df_rejected = pd.concat([df_rejected, df_fit_failed], ignore_index=True)
 
@@ -675,7 +703,9 @@ def execute_archival_drill(
     # Generate 4-panel diagnostic poster in archival_vetting subfolder
     archival_dir = os.path.join(results_dir, "archival_vetting")
     os.makedirs(archival_dir, exist_ok=True)
-    out_png = os.path.join(archival_dir, f"antares_TIC_{tid}.png")
+    sig_tag = cm.clean_field_text(candidate.get("signal_tag"))
+    poster_stem = sig_tag if sig_tag else f"TIC_{tid}"
+    out_png = os.path.join(archival_dir, f"antares_{poster_stem}.png")
     try:
         fig, axes = plt.subplots(2, 2, figsize=(14, 10))
         win_hrs = days_to_hours(min(0.18 * p_ref, 2.5 * dur_days))
@@ -848,6 +878,11 @@ def run_stage_3c_packaging(
     for r in capped:
         print(f"[!] TIC {r['candidate']['tic_id']}: {CENTROID_NOT_EVALUATED} without a passed spatial check; not packaged.")
     passing_cands = [r for r in passing_cands if not any(r is c for c in capped)]
+    non_cand = [r for r in passing_cands if cm.non_candidate_reason(r.get("candidate", {})) is not None]
+    for r in non_cand:
+        cand = r.get("candidate", {})
+        print(f"[!] TIC {cand.get('tic_id', 'UNKNOWN')}: {cm.non_candidate_reason(cand)}; not packaged.")
+    passing_cands = [r for r in passing_cands if not any(r is c for c in non_cand)]
     if not passing_cands:
         print("[!] No candidates passed Stage 3B archival vetting.")
         write_empty_tier3_outputs(results_dir)
@@ -1003,13 +1038,12 @@ def run_stage_3c_packaging(
     df_rank = df_rank.sort_values(
         by=["priority_score", "tsm", "rv_k_ck17_ms"],
         ascending=[False, False, False]
-    ).reset_index(drop=True)
+    )
+    sort_order = df_rank.index.tolist()
+    df_rank = df_rank.reset_index(drop=True)
     df_rank.insert(0, "rank", np.arange(1, len(df_rank) + 1))
 
-    ordered_tics = df_rank["tic_id"].tolist()
-    df_exofop = pd.DataFrame(exofop_rows)
-    df_exofop["sort_key"] = df_exofop["TIC ID"].apply(lambda x: ordered_tics.index(str(x)))
-    df_exofop = df_exofop.sort_values(by="sort_key").drop(columns=["sort_key"]).reset_index(drop=True)
+    df_exofop = pd.DataFrame(exofop_rows).iloc[sort_order].reset_index(drop=True)
 
     # Save to disk
     ranking_csv = os.path.join(results_dir, "antares_prioritized_targets_ranking.csv")
@@ -1078,17 +1112,62 @@ def run_antares_packager(
         df_survivors = df_survivors[df_survivors["tic_id"] == target_tic]
         fit_failed_tics = set(df_rejected["tic_id"][df_rejected["stage_3a_status"].notna()]) \
             if "stage_3a_status" in df_rejected.columns else set()
+        rejected_tics = set(df_rejected["tic_id"].astype(str).str.strip()) \
+            if "tic_id" in df_rejected.columns else set()
         if len(df_survivors) == 0 and target_tic in fit_failed_tics:
             # S3.10 (item 39.1): a failed Pleiades fit is never drilled, not even on an explicit --tic.
             print(f"[!] Target TIC {target_tic} has a failed Pleiades transit fit; it is not drilled.")
+        elif len(df_survivors) == 0 and target_tic in rejected_tics:
+            print(f"[!] Target TIC {target_tic} was rejected at Stage 3A; it is not drilled.")
         elif len(df_survivors) == 0:
+            t2_sub = None
+            if os.path.exists(tier2_csv):
+                df_t2_raw = pd.read_csv(tier2_csv)
+                if "tic_id" in df_t2_raw.columns:
+                    df_t2_raw["tic_id"] = df_t2_raw["tic_id"].astype(str).str.strip()
+                    t2_sub = df_t2_raw[df_t2_raw["tic_id"] == target_tic]
+                    for _, t2_row in t2_sub.iterrows():
+                        t2_reason = cm.non_candidate_reason(t2_row)
+                        if t2_reason is not None:
+                            raise ValueError(
+                                f"TIC {target_tic} carries a non-candidate/REVIEW state in Tier-2 summary ({t2_reason}); "
+                                f"refusing raw Tier-1 fallback drill."
+                            )
+                        sec_ne = cm.clean_field_text(t2_row.get("secondary_not_evaluated_reason"))
+                        if sec_ne:
+                            raise ValueError(
+                                f"TIC {target_tic} has unevaluated secondary eclipse in Tier-2 summary ({sec_ne}); "
+                                f"refusing raw Tier-1 fallback drill."
+                            )
             print(f"[!] Target TIC {target_tic} not found in surviving candidates. Searching in raw Tier-1...")
             df_raw = pd.read_csv(tier1_csv)
             df_raw["tic_id"] = df_raw["tic_id"].astype(str).str.strip()
-            sub = df_raw[df_raw["tic_id"] == target_tic]
-            if len(sub) == 0:
+            sub_raw = df_raw[df_raw["tic_id"] == target_tic]
+            if len(sub_raw) == 0:
                 raise ValueError(f"TIC {target_tic} not found in candidates report.")
-            df_survivors = sub.copy()
+            sub_valid, sub_blocked = cm.filter_valid_candidates(sub_raw)
+            if len(sub_valid) == 0:
+                reason = cm.non_candidate_reason(sub_blocked.iloc[0])
+                raise ValueError(f"TIC {target_tic} is a non-candidate/REVIEW row in Tier-1 report ({reason}).")
+            sub_valid = cm._dedup_signal_rows(
+                sub_valid, keep="first", period_cols=("period_days",), t0_cols=("t0_btjd",)
+            )
+            if t2_sub is not None and len(t2_sub):
+                # CODEX-H2 follow-up: Tier-2 rows of this TIC exist but every one is bound to another Tier-1 signal
+                # (stale input ephemeris or tier1_digest). Drilling the raw Tier-1 row would bypass that verdict.
+                surviving_idx = []
+                for idx_s, s_row in sub_valid.iterrows():
+                    conflicts = [cm.tier2_binding_conflict(r, s_row) for _, r in t2_sub.iterrows()]
+                    if not all(c is not None for c in conflicts):
+                        surviving_idx.append(idx_s)
+                if not surviving_idx:
+                    first_conflict = cm.tier2_binding_conflict(t2_sub.iloc[0], sub_valid.iloc[0])
+                    raise ValueError(
+                        f"TIC {target_tic} has only stale Tier-2 rows bound to another Tier-1 signal ({first_conflict}); "
+                        f"refusing raw Tier-1 fallback drill."
+                    )
+                sub_valid = sub_valid.loc[surviving_idx].reset_index(drop=True)
+            df_survivors = sub_valid.copy()
             df_survivors["period_d"] = df_survivors["period_days"]
             df_survivors["corr_risk"] = 15.0
 
@@ -1102,9 +1181,17 @@ def run_antares_packager(
     vetted_results = []
     audit_rows = []
 
+    tic_counts = df_survivors["tic_id"].astype(str).str.strip().value_counts().to_dict() if "tic_id" in df_survivors.columns else {}
     for _, row in df_survivors.iterrows():
+        cand_dict = row.to_dict()
+        tid_s = str(row["tic_id"]).strip()
+        if tic_counts.get(tid_s, 0) > 1 and not cm.clean_field_text(cand_dict.get("signal_tag")):
+            p_s = to_clean_float(cand_dict.get("period_d"), to_clean_float(cand_dict.get("period_days"), np.nan))
+            t0_s = to_clean_float(cand_dict.get("t0_btjd"), np.nan)
+            p_part = f"P{p_s:.4f}" if np.isfinite(p_s) else "Pna"
+            cand_dict["signal_tag"] = f"TIC_{tid_s}_{p_part}_T{t0_s:.3f}" if np.isfinite(t0_s) else f"TIC_{tid_s}_{p_part}"
         res = execute_archival_drill(
-            candidate=row.to_dict(),
+            candidate=cand_dict,
             results_dir=results_dir,
             min_spoc_snr_red=min_snr
         )
@@ -1162,7 +1249,16 @@ if __name__ == "__main__":
     parser.add_argument("--tic", type=str, default=None, help="Target TIC ID to process individually")
     parser.add_argument("--force-all", action="store_true", help="Bypass Stage 3A gate and drill all candidates")
     parser.add_argument("--min-snr", type=float, default=3.8, help="Minimum SPOC red-noise SNR for CTOI inclusion (default: 3.8)")
+    parser.add_argument("--allow-uncalibrated-legacy", action="store_true", help="Explicitly opt into deprecated uncalibrated legacy Tier-3 execution (CD-V93-04)")
     args = parser.parse_args()
+    if not args.allow_uncalibrated_legacy and os.environ.get("ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY") != "1":
+        sys.stderr.write(
+            "[DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] antares_packager.py is excluded from v0.9.3 scientific workflows "
+            "(unrouted in m_harness; depends on legacy VPS). Use Tier 1 + tools/generate_dossier.py, or pass "
+            "--allow-uncalibrated-legacy (or ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1) for historical reproduction.\n"
+        )
+        sys.exit(2)
+    sys.stderr.write("[WARNING — DEPRECATED / UNCALIBRATED LEGACY — CD-V93-04] Running legacy antares_packager.py for historical reproduction only; no v0.9.3 scientific guarantees apply.\n")
 
     run_antares_packager(
         results_dir=args.results_dir,

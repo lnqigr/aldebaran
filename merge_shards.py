@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 
+import candidate_membership as cm
 import run_identity as ri
 
 # Exit codes
@@ -622,6 +623,15 @@ def load_and_validate_candidate_shards(
                 raise ShardReductionError(
                     f"Malformed TIC ID '{raw_tic}' in artifact '{resolved_path}' at row {ordinal}: "
                     f"must be a valid integer string without float coercion.",
+                    stage="candidate_merging",
+                    exit_code=EXIT_VALIDATION_ERROR
+                )
+
+            non_cand_reason = cm.non_candidate_reason(row)
+            if non_cand_reason is not None:
+                raise ShardReductionError(
+                    f"Row {ordinal} (TIC {raw_tic}) in candidate artifact '{resolved_path}' "
+                    f"carries non-candidate/REVIEW state ({non_cand_reason}).",
                     stage="candidate_merging",
                     exit_code=EXIT_VALIDATION_ERROR
                 )
@@ -1487,6 +1497,19 @@ def orchestrate_downstream_stages(
             "reason": "No candidates present in consolidated catalog."
         })
         return stages_executed
+
+    _, df_non_cand = cm.filter_valid_candidates(df_consolidated)
+    if len(df_non_cand) > 0:
+        bad_items = ", ".join(
+            f"TIC {str(r.get('tic_id', 'UNKNOWN')).strip()} ({cm.non_candidate_reason(r)})"
+            for _, r in df_non_cand.head(5).iterrows()
+        )
+        raise ShardReductionError(
+            f"Consolidated candidate catalog contains {len(df_non_cand)} non-candidate/REVIEW row(s) [{bad_items}]. "
+            f"Refusing downstream Pleiades/Antares/TRICERATOPS execution.",
+            stage="downstream_orchestration",
+            exit_code=EXIT_VALIDATION_ERROR
+        )
 
     # Check for duplicate TICs (multi-signal / multiple observations on same host)
     if "tic_id" in df_consolidated.columns:

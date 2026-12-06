@@ -157,6 +157,10 @@ def run_vet(search, cand, catalog=None):
     return result, written, catalog
 
 
+# V93-P0-DELTA (2026-11-20): pleiades no longer clips in-transit cadences below -8 MAD. In these fixtures
+# (2000 ppm transit, 300 ppm noise) the old clip removed the noisiest in-transit points and biased the fit low;
+# fitted depth, b, Rp and stitched SNR moved toward the injected 2000 ppm (old values in the comments, new values
+# are the midpoint of the Linux and Windows runs). Every categorical field, VPS score included, is unchanged.
 # Pinned outputs. Categorical fields are exact. Numeric fields carry a tolerance
 # met by both the Linux venv (Python 3.11, numpy 1.23.5, scipy 1.13.1) and
 # Windows (Python 3.14, numpy 2.5.4, scipy 1.18.1).
@@ -168,12 +172,12 @@ PINNED = {
         "vps_score": 0.2,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1823.65,
+        "fitted_depth_ppm": 1862.7,  # V93-P0-DELTA, was 1823.65
         "fitted_duration_hours": 2.695,
         "fitted_rp_earth": 4.66,
-        "impact_param_b": 0.324,
+        "impact_param_b": 0.348,  # V93-P0-DELTA, was 0.324
         "dur_to_kepler_max": 0.98,
-        "stitched_primary_snr": 77.325,
+        "stitched_primary_snr": 81.295,  # V93-P0-DELTA, was 77.325
         "secondary_snr_sigma": 1.795,
         "sec_eclipse_phase": 0.135,
         "sec_eclipse_zone": 'eccentric',
@@ -194,12 +198,12 @@ PINNED = {
         "vps_score": 99.9,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1823.65,
+        "fitted_depth_ppm": 1862.7,  # V93-P0-DELTA, was 1823.65
         "fitted_duration_hours": 2.695,
         "fitted_rp_earth": 4.66,
-        "impact_param_b": 0.324,
+        "impact_param_b": 0.348,  # V93-P0-DELTA, was 0.324
         "dur_to_kepler_max": 0.98,
-        "stitched_primary_snr": 77.325,
+        "stitched_primary_snr": 81.295,  # V93-P0-DELTA, was 77.325
         "secondary_snr_sigma": 1.795,
         "sec_eclipse_phase": 0.135,
         "sec_eclipse_zone": 'eccentric',
@@ -222,14 +226,14 @@ PINNED = {
         "vps_score": 99.9,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1843.4,
+        "fitted_depth_ppm": 1864.2,  # V93-P0-DELTA, was 1843.4
         "fitted_duration_hours": 2.69,
         "fitted_rp_earth": 4.68,
         "impact_param_b": 0.34,
         "dur_to_kepler_max": 0.98,
-        "stitched_primary_snr": 78.84,
+        "stitched_primary_snr": 81.325,  # V93-P0-DELTA, was 78.84
         "secondary_snr_sigma": 18.55,
-        "sec_eclipse_phase": 0.491,
+        "sec_eclipse_phase": 0.5,  # V93-AUDIT-B8: Cp secondary phase (was 0.491 from unwhitened raw scan)
         "sec_eclipse_zone": 'circular',
         "sec_penalty_applied": True,
         "is_known_tess_eb": False,
@@ -248,12 +252,12 @@ PINNED = {
         "vps_score": 80.2,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1823.65,
+        "fitted_depth_ppm": 1862.7,  # V93-P0-DELTA, was 1823.65
         "fitted_duration_hours": 2.695,
         "fitted_rp_earth": 4.66,
-        "impact_param_b": 0.324,
+        "impact_param_b": 0.348,  # V93-P0-DELTA, was 0.324
         "dur_to_kepler_max": 0.98,
-        "stitched_primary_snr": 77.325,
+        "stitched_primary_snr": 81.295,  # V93-P0-DELTA, was 77.325
         "secondary_snr_sigma": 1.795,
         "sec_eclipse_phase": 0.135,
         "sec_eclipse_zone": 'eccentric',
@@ -274,12 +278,12 @@ PINNED = {
         "vps_score": 46.65,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1827.25,
+        "fitted_depth_ppm": 1862.6,  # V93-P0-DELTA, was 1827.25
         "fitted_duration_hours": 2.69,
-        "fitted_rp_earth": 27.975,
+        "fitted_rp_earth": 28.245,  # V93-P0-DELTA, was 27.975
         "impact_param_b": 0.33,
         "dur_to_kepler_max": 0.16,
-        "stitched_primary_snr": 77.26,
+        "stitched_primary_snr": 81.1,  # V93-P0-DELTA, was 77.26
         "secondary_snr_sigma": 1.795,
         "sec_eclipse_phase": 0.135,
         "sec_eclipse_zone": 'eccentric',
@@ -300,12 +304,12 @@ PINNED = {
         "vps_score": 51.6,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1817.45,
+        "fitted_depth_ppm": 1846.05,  # V93-P0-DELTA, was 1817.45
         "fitted_duration_hours": 1.76,
         "fitted_rp_earth": 0.7,
         "impact_param_b": 0.2825,
         "dur_to_kepler_max": 2.28,
-        "stitched_primary_snr": 66.32,
+        "stitched_primary_snr": 69.97,  # V93-P0-DELTA, was 66.32
         "secondary_snr_sigma": 2.1,
         "sec_eclipse_phase": 0.705,
         "sec_eclipse_zone": 'eccentric',
@@ -326,12 +330,12 @@ PINNED = {
         "vps_score": 36.1,
         "refined_period_days": 2.999632,
         "refined_t0_btjd": 2001.2985,
-        "fitted_depth_ppm": 1823.65,
+        "fitted_depth_ppm": 1862.7,  # V93-P0-DELTA, was 1823.65
         "fitted_duration_hours": 2.695,
         "fitted_rp_earth": 4.66,
-        "impact_param_b": 0.324,
+        "impact_param_b": 0.348,  # V93-P0-DELTA, was 0.324
         "dur_to_kepler_max": 0.98,
-        "stitched_primary_snr": 77.325,
+        "stitched_primary_snr": 81.295,  # V93-P0-DELTA, was 77.325
         "secondary_snr_sigma": 1.795,
         "sec_eclipse_phase": 0.135,
         "sec_eclipse_zone": 'eccentric',
@@ -383,7 +387,7 @@ PINNED = {
         "fitted_rp_earth": 42.24,
         "impact_param_b": 0.5,
         "dur_to_kepler_max": 0.69,
-        "stitched_primary_snr": 73.44,
+        "stitched_primary_snr": 77.46,  # V93-P0-DELTA, was 73.44
         "secondary_snr_sigma": 1.87,
         "sec_eclipse_phase": 0.698,
         "sec_eclipse_zone": 'eccentric',

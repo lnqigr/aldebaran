@@ -59,7 +59,8 @@ def make_fixture(base):
     assert result['passed']
     config = dict(manifest_sha256=ri.sha256_file(manifest_path), injection_design=design.as_dict(),
                   draw_files_sha256={path.name: ri.sha256_file(path)}, preflight_sha256=ri.sha256_file(pre),
-                  injection_python=sys.executable, run_id='s5_fixture', max_live_injection_bytes=20_000_000_000)
+                  injection_python=sys.executable, run_id='s5_fixture', max_live_injection_bytes=20_000_000_000,
+                  pilot_exclusion_empty_snapshot=True)
     config_path = base / 'config.json'
     cr.save(config_path, config)
     prereg = base / 'SYNTHETIC_PREREGISTRATION.md'
@@ -183,6 +184,107 @@ class CohortDriverTests(unittest.TestCase):
                 result = cr.noise_pregate(None, manifest, base, base, bound, base)
             self.assertTrue(result['gate']['blocks_m4'])
             self.assertEqual(result['evaluation_failures'][0]['tic_id'], 'failed')
+
+    def test_failed_m4_host_blocks_gate_even_when_other_hosts_pass(self):
+        """S5F-R2-P2-1 gate_ignores_failed_hosts: a host that cannot be evaluated stays in the bound set."""
+        from m_harness import fidelity
+        values = {f: 1.0 for f in fidelity.NOISE_FIELDS}
+        good = lambda tic, *a: dict(star=tic, U=dict(values), N1=dict(values))
+        def prepare(row, *a):
+            if row['host']['tic_id'] == 'failed':
+                raise cr.ControlFailure('NULL_TRANSFORM_FAILED')
+            return dict(case=dict(source_fits='x.fits')), {}
+        for hosts, blocks in ((['ok'], False), (['ok', 'failed'], True)):
+            with self.subTest(hosts=hosts), tempfile.TemporaryDirectory(prefix='s5-gate-mix-') as tmp:
+                base = Path(tmp)
+                bound = ri.BoundRun.open_or_resume(base / 'identity.json', run_id='gate_mix', runner='test',
+                                                   code_files=[__file__], repo_dir=REPO)
+                manifest = dict(cohorts=dict(M4=[dict(tic_id=t, sector=40, source_fits='x.fits') for t in hosts]))
+                with patch.object(cr, 'prepare_case', side_effect=prepare), patch('lightkurve.read'), \
+                     patch.object(fidelity, 'production_arrays', return_value=(None, None)), \
+                     patch.object(fidelity, 'star_row', side_effect=good):
+                    result = cr.noise_pregate(None, manifest, base, base, bound, base)
+                self.assertIs(result['gate']['blocks_m4'], blocks)
+
+    def test_injection_failure_stays_in_completeness_denominator(self):
+        """S5F-R2-P2-1 injection_failure_leaves_denominator."""
+        with tempfile.TemporaryDirectory(prefix='s5-injfail-control-') as tmp:
+            _, args = make_fixture(Path(tmp))
+            manifest, catalogs, draws, design, _ = cr.load_inputs(args['manifest_path'], args['draws_dir'],
+                                                                 cr.read(args['config_path']))
+            plan = cr.plan_cases(manifest, draws)
+            drawn = [r for r in plan if r['arm'] == 'M1' and r['draw']['truth'] is not None]
+            self.assertTrue(drawn)
+            items = {row['case_id']: dict(record=cr.error_record(row, 'ERROR', 'fixture'), times_path=None)
+                     for row in plan}
+            items[drawn[0]['case_id']]['preparation_failed'] = True
+            tables = cr.build_tables(None, manifest, catalogs, draws, design, plan, items,
+                                     dict(gate=dict(blocks_m4=True)))
+            row = next(r for r in tables['m1_rows'] if r['case_id'] == drawn[0]['case_id'])
+            self.assertEqual(row['line'], 'INJECTION_FAILED')
+            self.assertEqual(tables['m1_completeness_candidate']['pooled']['n_evaluated'], len(drawn))
+
+    def _refused_before_gate(self, args, message):
+        with patch.object(cr, 'noise_pregate', side_effect=AssertionError('run passed its input checks')):
+            with self.assertRaisesRegex(cr.ControlFailure, message):
+                cr.run(None, **args)
+
+    def test_changed_preflight_bytes_are_refused(self):
+        """S5F-R2-P2-1 skip_preflight_hash: same content, other bytes, old bound hash."""
+        with tempfile.TemporaryDirectory(prefix='s5-preflight-hash-') as tmp:
+            _, args = make_fixture(Path(tmp))
+            path = args['preflight_path']
+            path.write_text(path.read_text(encoding='utf-8') + '\n', encoding='utf-8')
+            self.assertTrue(cr.read(path)['passed'])
+            self._refused_before_gate(args, 'PREFLIGHT_CHANGED')
+
+    def test_preflight_cohort_mismatch_is_refused(self):
+        """S5F-R2-P2-1 skip_preflight_cohorts: valid hash and passed=True, but other hosts or a failed host."""
+        with tempfile.TemporaryDirectory(prefix='s5-preflight-cohort-') as tmp:
+            _, args = make_fixture(Path(tmp))
+            original, config = cr.read(args['preflight_path']), cr.read(args['config_path'])
+            def drop_host(pre):
+                pre['cohorts']['M3']['hosts'] = pre['cohorts']['M3']['hosts'][:1]
+            def failed_host(pre):
+                pre['cohorts']['M3']['n_passed'] = pre['cohorts']['M3']['n_hosts'] - 1
+            for change in (drop_host, failed_host):
+                with self.subTest(change=change.__name__):
+                    pre = copy.deepcopy(original)
+                    change(pre)
+                    cr.save(args['preflight_path'], pre)
+                    cr.save(args['config_path'], dict(config, preflight_sha256=ri.sha256_file(args['preflight_path'])))
+                    self._refused_before_gate(args, 'PREFLIGHT_COHORT_MISMATCH')
+
+    def test_completed_attempt_after_success_is_refused(self):
+        """S5F-R2-P2-1 allow_attempt_after_success."""
+        with tempfile.TemporaryDirectory(prefix='s5-after-success-') as tmp:
+            base = Path(tmp)
+            prereg = base / 'prereg.md'
+            prereg.write_text('synthetic', encoding='utf-8')
+            bound = ri.BoundRun.open_or_resume(base / 'identity.json', run_id='after_success', runner='test',
+                                               code_files=[__file__], preregistration_path=prereg, repo_dir=REPO)
+            row = dict(case_id='case', arm='M3', host=dict(tic_id='case'))
+            for number, status in ((1, 'EMPTY_LOW_SDE'), (2, 'EMPTY_LOW_SDE')):
+                directory = base / 'out/attempts/case' / f'{number:04d}'
+                directory.mkdir(parents=True)
+                attempt_id = f'case_attempt_{number:04d}'
+                bound.save_item_record(directory / 'started.json', dict(case_id='case', attempt_id=attempt_id))
+                bound.save_item_record(directory / 'result.json', dict(case_id='case', arm='M3', attempt_id=attempt_id,
+                    item=dict(record=cr.error_record(row, status, 'fixture'), times_path=None),
+                    detector_record_path=None, detector_record_sha256=None))
+            with patch.object(runner, 'run_cases', side_effect=AssertionError('no new attempt expected')):
+                with self.assertRaisesRegex(ri.RunIdentityError, 'ATTEMPT_AFTER_SUCCESS'):
+                    cr.case_result(None, row, base, base, sys.executable, REPO, base / 'out', bound, {}, prereg)
+
+    def test_scratch_overlapping_protected_paths_is_refused(self):
+        """S5F-R2-P2-1 no_scratch_separation: inside, equal to or a parent of root, out or repo."""
+        with tempfile.TemporaryDirectory(prefix='s5-scratch-control-') as tmp:
+            _, args = make_fixture(Path(tmp))
+            for scratch in (args['root'] / 'scratch', args['root'], args['out'], args['out'] / 'scratch',
+                            Path(tmp), REPO / 'w0_1_scratch_control', REPO):
+                with self.subTest(scratch=str(scratch)):
+                    self._refused_before_gate(dict(args, scratch_root=scratch), 'SCRATCH_MUST_BE_SEPARATE')
+            self.assertFalse((REPO / 'w0_1_scratch_control').exists())
 
     def test_injection_preparation_distinguishes_technical_and_control_failure(self):
         with tempfile.TemporaryDirectory(prefix='s5-prepare-control-') as tmp:

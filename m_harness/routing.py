@@ -58,6 +58,37 @@ class RoutingError(RuntimeError):
     """A routing guard refused the case or the query. The detector is not run, or the run is not valid."""
 
 
+def normalize_stellar(raw):
+    """Production stellar normalization (aldebaran._normalize_stellar_gaia_entry), applied to staged records.
+
+    Production sends every cached or live lookup through it; returning the staged record unchanged caused the
+    290 P5 technical errors (null mass or uncertainty, missing e_r_star). Kept as a transcription so that every
+    detector arm, including released 0.9.2 code, sees the same production-shaped record.
+    """
+    def num(v):
+        try:
+            x = float(v)
+            return x if np.isfinite(x) else np.nan
+        except Exception:
+            return np.nan
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(r_star=np.nan, e_r_star=np.nan, m_star=np.nan, e_m_star=np.nan, teff=np.nan, ruwe=np.nan,
+               has_params=False, tic_query_error=None, gaia_query_error=None)
+    r, t = num(raw.get("r_star", raw.get("rad"))), num(raw.get("teff", raw.get("Teff")))
+    er, m = num(raw.get("e_r_star", raw.get("e_rad"))), num(raw.get("m_star", raw.get("mass")))
+    em, ruwe = num(raw.get("e_m_star", raw.get("e_mass"))), num(raw.get("ruwe"))
+    if np.isfinite(r) and r > 0 and np.isfinite(t) and t > 0:
+        m_clean = m if (np.isfinite(m) and m > 0) else r ** 1.1
+        out.update(r_star=r, e_r_star=er if (np.isfinite(er) and er > 0) else 0.10 * r, teff=t, m_star=m_clean,
+                   e_m_star=em if (np.isfinite(em) and em > 0) else 0.12 * m_clean, has_params=True)
+    if np.isfinite(ruwe):
+        out["ruwe"] = ruwe
+    for key in ("tic_query_error", "gaia_query_error"):
+        if raw.get(key):
+            out[key] = str(raw[key])[:150]
+    return out
+
+
 def sha256_file(path):
     return fixtures.sha256_file(path)
 
@@ -77,6 +108,7 @@ def check_case(case, root):
     sectors = [int(r["sector"]) for r in case["lightcurves"]]
     if sectors.count(int(case["sector"])) != 1:
         raise RoutingError("CASE_INCOMPLETE: the discovery sector must appear exactly once in lightcurves")
+    from . import nulls_n_inv as _ninv
     for r in case["lightcurves"]:
         if set(r) - LIGHTCURVE_KEYS:
             raise RoutingError(f"DETECTOR_TRUTH_LEAK: light curve row has unexpected fields {sorted(set(r) - LIGHTCURVE_KEYS)}")
@@ -85,6 +117,9 @@ def check_case(case, root):
             raise RoutingError(f"INPUT_MISSING: {r['path']}")
         if sha256_file(p) != r["sha256"]:
             raise RoutingError(f"INPUT_HASH_MISMATCH: {r['path']}")
+        ident = _ninv.inspect_fits_identity(p, expected_tic=str(case["tic_id"]), expected_sector=int(r["sector"]))
+        if not ident["ok"]:
+            raise RoutingError(f"FITS_IDENTITY_FAILED ({r['path']}): {ident['reason']}")
     disc = next(r for r in case["lightcurves"] if int(r["sector"]) == int(case["sector"]))
     if disc["path"] != case["source_fits"] or disc["sha256"] != case["source_sha256"]:
         raise RoutingError("CASE_INCONSISTENT: source_fits or source_sha256 differs from the discovery light curve row")
@@ -94,6 +129,9 @@ def check_case(case, root):
             raise RoutingError(f"INPUT_MISSING: {case['tpf_fits']}")
         if sha256_file(p) != case["tpf_sha256"]:
             raise RoutingError(f"INPUT_HASH_MISMATCH: {case['tpf_fits']}")
+        t_ident = _ninv.inspect_fits_identity(p, expected_tic=str(case["tic_id"]), expected_sector=int(case["sector"]))
+        if not t_ident["ok"]:
+            raise RoutingError(f"FITS_IDENTITY_FAILED ({case['tpf_fits']}): {t_ident['reason']}")
 
 
 class Product:
@@ -116,6 +154,8 @@ class Product:
                                           expected_sha256=self.sha256, match=actual == self.sha256))
         if actual != self.sha256:
             raise RoutingError(f"INPUT_HASH_MISMATCH at download: {self.path}")
+        if 'quality_bitmask' in kwargs:
+            return lk.read(self.path, quality_bitmask=kwargs['quality_bitmask'])
         return lk.read(self.path)
 
     def download_all(self, **kwargs):
@@ -171,7 +211,7 @@ class OfflineRouter:
         if str(tic_id).lstrip("0") != str(self.case["tic_id"]).lstrip("0"):
             raise RoutingError(f"ROUTING_UNEXPECTED_QUERY (stellar): TIC {tic_id}")
         self.queries.append(dict(kind="stellar", target=str(tic_id), sector=None, problems=[]))
-        return dict(self.case["stellar"])
+        return normalize_stellar(self.case["stellar"])
 
     def known_transits(self, tic_id):
         if str(tic_id).lstrip("0") != str(self.case["tic_id"]).lstrip("0"):
@@ -184,6 +224,8 @@ class OfflineRouter:
         sink = self.search
 
         class RecordingBLS(real):                      # same computation; keeps the inputs and the result
+            _sink = sink
+
             def __init__(self, t, y, dy=None, **kw):
                 sink["times"] = np.array(t, dtype=float, copy=True)
                 super().__init__(t, y, dy=dy, **kw)

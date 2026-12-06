@@ -14,13 +14,13 @@ SNR_inj (the conditioning variable of M1, CROWDSAP-SNR-01 definition):
   sigma_T14  1.4826 MAD of the means of out-of-transit bins of width T14 (at least 10 bins)
 all on the uninjected discovery sector after production extraction, upper clip and detrending.
 
-Bins fixed by item 31.8: SNR_inj [4, 6), [6, 8) and [8, 10]. The declared domain (depth 180 to 30,000 ppm, Rp <= 15 R_E)
-bounds every draw. Every other design value (period and impact parameter ranges, T0 conditions, injections per host,
+Bins fixed by item 31.8: SNR_inj [4, 6), [6, 8) and [8, 10]. The declared domain (depth 180 to 35,000 ppm since v9.3, Rp <= 15 R_E)
+bounds every draw; DRAFT_DESIGN_V92 keeps the 30,000 ppm design of the saved v9.2 / Run 8 draws. Every other design value (period and impact parameter ranges, T0 conditions, injections per host,
 bins above 10, seeds) is a field of InjectionDesign and must come from
 the frozen M preregistration; DRAFT_DESIGN carries the values recommended in ARGON_QUEUE and is labelled as a draft.
 """
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +38,8 @@ SOLVE_FIELDS = ('valid', 'stop_reason', 'snr_target', 'snr_achieved', 'snr_resid
                 'snr_status', 'noise_n_ev', 'k', 't14', 'depth', 'depth_target', 'sigma_t14', 'n_ev')
 STOP_REASONS = ('CONVERGED', 'NOT_CONVERGED_50', 'NOISE_INVALID_START', 'NOISE_INVALID', 'DEPTH_OUTSIDE_K_BRACKET',
                 'OUTSIDE_VALID_RANGE', 'MODEL_ERROR')
-DEPTH_DOMAIN_PPM = (180.0, 30000.0)                           # declared domain, items 31.2 and 31.9
+DEPTH_DOMAIN_PPM_V92 = (180.0, 30000.0)                       # v9.2 domain of the saved draws, items 31.2 and 31.9
+DEPTH_DOMAIN_PPM = (180.0, 35000.0)                           # v9.3 domain (AUD-11): DEPTH_UPPER bound of the detector
 RP_MAX_EARTH = 15.0                                           # declared domain: Rp <= 15 R_E
 
 
@@ -80,6 +81,8 @@ DRAFT_DESIGN = InjectionDesign(
     status="DRAFT",
     open_questions=(),  # item 43 fixes the design; the manifest and run authorization remain separate
 )
+# The design of the saved v9.2 / Run 8 draws, byte-for-byte (a test pins it to run08_cell_a/config_cell_a.json).
+DRAFT_DESIGN_V92 = replace(DRAFT_DESIGN, depth_domain_ppm=DEPTH_DOMAIN_PPM_V92)
 
 
 def _in_bin(snr, lo, hi, closed_at):
@@ -371,6 +374,7 @@ def draw_m1_host(ald, host, root, design, host_index, targets=None):
             out.append(dict(family='planet', snr_bin_index=bi, snr_bin=bin_label(lo, hi),
                             snr_target=target if target is not None else next((a['snr_target'] for a in attempts if 'snr_target' in a), None),
                             period_population=conditional_period_range(ctx['m_star'], ctx['r_star'], design),
+                            depth_domain_ppm=list(design.depth_domain_ppm),   # the domain these draws were made with (F2)
                             slot=slot, seed=seed, truth=truth, attempts=attempts,
                             status='DRAWN' if truth is not None else 'DRAW_FAILED'))
     return out

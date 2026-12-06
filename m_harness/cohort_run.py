@@ -53,6 +53,11 @@ def load_inputs(manifest_path, draws_dir, config):
         if item['tic_id'] != h['tic_id'] or item['host_index'] != i:
             raise ControlFailure('SAVED_DRAW_HOST_CHANGED')
         rows = item['rows']
+        if config.get('verify_draw_domain'):    # P3-3, opt-in: the draws must come from the run design's depth domain
+            try:
+                estimands.check_draw_domain(rows, design)
+            except ValueError as exc:
+                raise ControlFailure(str(exc)) from exc
         if [(r['snr_bin_index'], r['slot']) for r in rows] != [(b, s) for b in range(len(design.snr_bins))
                                                                          for s in range(design.n_per_bin)]:
             raise ControlFailure('SAVED_DRAW_SLOTS_CHANGED')
@@ -68,9 +73,82 @@ def load_inputs(manifest_path, draws_dir, config):
     all_hosts = [h for group in (manifest['cohorts'], manifest['diagnostic_strata']) for hh in group.values() for h in hh]
     if len({h['tic_id'] for h in all_hosts}) != len(all_hosts):
         raise ControlFailure('COHORT_OVERLAP')
+    from aldebaran_core.pilot_exclusions import parse_pilot_exclusion_ledger
+    excluded_pilot_sectors = set()
+    _derived_excl_keys = (
+        'pilot_exclusion_admission_mode',
+        'pilot_exclusion_ledger_bound_path',
+        'pilot_exclusion_ledger_bound_sha256',
+    )
+    if any(k in config for k in _derived_excl_keys):
+        raise ControlFailure(
+            'CONTRADICTORY_PILOT_EXCLUSION_CONFIG: caller config must not pre-populate derived binding keys '
+            + str([k for k in _derived_excl_keys if k in config])
+        )
+    excl_ledger = config.get('pilot_exclusion_ledger')
+    if excl_ledger is not None and (not isinstance(excl_ledger, str) or not excl_ledger.strip()):
+        raise ControlFailure('INVALID_PILOT_EXCLUSION_LEDGER_PATH')
+    expected_excl_sha = config.get('pilot_exclusion_ledger_sha256')
+    if 'pilot_exclusion_ledger_sha256' in config and expected_excl_sha is not None:
+        if not isinstance(expected_excl_sha, str) or len(expected_excl_sha.strip()) != 64:
+            raise ControlFailure('INVALID_PILOT_EXCLUSION_LEDGER_SHA256')
+    default_excl = Path(__file__).resolve().parents[1] / 'pilot_sector_exclusions.json'
+    if 'pilot_exclusion_empty_snapshot' in config and not isinstance(config['pilot_exclusion_empty_snapshot'], bool):
+        raise ControlFailure(
+            'INVALID_PILOT_EXCLUSION_EMPTY_SNAPSHOT_TYPE: expected JSON boolean, got '
+            + type(config['pilot_exclusion_empty_snapshot']).__name__
+        )
+    explicit_empty_snapshot = (config.get('pilot_exclusion_empty_snapshot') is True)
+    if explicit_empty_snapshot and (excl_ledger or expected_excl_sha is not None or default_excl.is_file()):
+        raise ControlFailure(
+            'CONTRADICTORY_PILOT_EXCLUSION_CONFIG: pilot_exclusion_empty_snapshot=True cannot be combined with '
+            'a ledger path, expected ledger sha256, or present repo-root exclusion ledger'
+        )
+    excl_path_used = None
+    excl_sha_used = None
+    if excl_ledger:
+        ep = Path(excl_ledger)
+        if not ep.is_file():
+            raise ControlFailure('PILOT_EXCLUSION_LEDGER_MISSING: ' + str(ep))
+        try:
+            parsed_excl = parse_pilot_exclusion_ledger(ep)
+        except ValueError as exc:
+            raise ControlFailure(str(exc)) from exc
+        if expected_excl_sha and parsed_excl['sha256'] != expected_excl_sha:
+            raise ControlFailure('PILOT_EXCLUSION_LEDGER_SHA256_MISMATCH: ' + str(ep))
+        excluded_pilot_sectors.update(parsed_excl['sectors'])
+        excl_path_used = parsed_excl['path']
+        excl_sha_used = parsed_excl['sha256']
+        inputs.append(str(ep))
+    elif default_excl.is_file():
+        try:
+            parsed_excl = parse_pilot_exclusion_ledger(default_excl)
+        except ValueError as exc:
+            raise ControlFailure(str(exc)) from exc
+        if expected_excl_sha and parsed_excl['sha256'] != expected_excl_sha:
+            raise ControlFailure('PILOT_EXCLUSION_LEDGER_SHA256_MISMATCH: ' + str(default_excl))
+        excluded_pilot_sectors.update(parsed_excl['sectors'])
+        excl_path_used = parsed_excl['path']
+        excl_sha_used = parsed_excl['sha256']
+        inputs.append(str(default_excl))
+    elif not explicit_empty_snapshot:
+        if expected_excl_sha is not None:
+            raise ControlFailure('CONTRADICTORY_PILOT_EXCLUSION_CONFIG: pilot_exclusion_ledger_sha256 given without a ledger')
+        raise ControlFailure('PILOT_EXCLUSION_LEDGER_REQUIRED')
+    if excl_sha_used is not None:
+        config['pilot_exclusion_admission_mode'] = 'BOUND_LEDGER'
+        config['pilot_exclusion_ledger_bound_path'] = excl_path_used
+        config['pilot_exclusion_ledger_bound_sha256'] = excl_sha_used
+    else:
+        config['pilot_exclusion_admission_mode'] = 'EXPLICIT_EMPTY_SNAPSHOT'
     for h in all_hosts:
         if h['known_transits'] or int(h['sector']) == 108 or any(int(r['sector']) == 108 for r in h['lightcurves']):
             raise ControlFailure('BLINDING_OR_SECTOR_108')
+        if excluded_pilot_sectors and (
+            int(h['sector']) in excluded_pilot_sectors
+            or any(int(r['sector']) in excluded_pilot_sectors for r in h['lightcurves'])
+        ):
+            raise ControlFailure('PILOT_EXCLUDED_SECTOR')
     return manifest, catalogs, draws, design, inputs
 
 
@@ -108,7 +186,17 @@ def prepare_injection(request_path):
                                 error=f'{type(exc).__name__}: {exc}'))
 
 
-def prepare_case(row, root, scratch, injection_python, repo):
+def v93_of(config):
+    """Item 57.1: the null transforms and the noise pre-gate follow the run's own preprocessing switch, never a default."""
+    return 'V93_PREPROCESS' in (config.get('rc2_switches') or ())
+
+
+def _v93_kw(v93):
+    """The v93 argument only when it is on: a legacy (v93=False) call is then the call of every earlier stage, byte for byte."""
+    return dict(v93=True) if v93 else {}
+
+
+def prepare_case(row, root, scratch, injection_python, repo, serialized_m1=None, v93=False):
     h, cid, arm = row['host'], row['case_id'], row['arm']
     base = runner._case_from_host(h, cid)
     # Verify originals before deriving copies; stale hashes are a control failure.
@@ -116,6 +204,9 @@ def prepare_case(row, root, scratch, injection_python, repo):
         if not Path(path).is_file():
             raise FileNotFoundError(path)
     routing.check_case(base, root)
+    if arm == 'M1' and serialized_m1:
+        from . import serialized_m1 as sm1   # Item 46: bound bundle instead of a new injection
+        return sm1.load_case(serialized_m1, row)
     if arm == 'M1':
         req = dict(host=h, case_id=cid, truth=row['draw']['truth'], root=str(root), scratch=str(scratch),
                    result=str(scratch / 'injection_result.json'))
@@ -134,14 +225,21 @@ def prepare_case(row, root, scratch, injection_python, repo):
                     originals=[r['sha256'] for r in h['lightcurves']] + ([h['tpf_sha256']] if h['tpf_fits'] else [])), prepared
     if arm == 'N1':
         case = runner._copy_case(base, root, scratch, cid)
-        transform = nulls.transform_case(case, scratch, ri.sha256_file)
+        transform = nulls.transform_case(case, scratch, ri.sha256_file, **_v93_kw(v93))
         if not transform['ok']:
             raise ControlFailure('NULL_TRANSFORM_FAILED: ' + str(transform))
+        return dict(case=case, root=str(scratch), arm=arm), dict(transform=transform)
+    if arm == 'N_inv':
+        from . import nulls_n_inv
+        case = runner._copy_case(base, root, scratch, cid)
+        transform = nulls_n_inv.transform_case(case, scratch, ri.sha256_file)
+        if not transform['ok']:
+            raise ControlFailure('N_INV_TRANSFORM_FAILED: ' + str(transform))
         return dict(case=case, root=str(scratch), arm=arm), dict(transform=transform)
     return dict(case=base, root=str(root), arm=arm), {}
 
 
-def noise_pregate(ald, manifest, root, scratch_root, bound, out):
+def noise_pregate(ald, manifest, root, scratch_root, bound, out, v93=False):
     """Must finish before looking at any saved or new null detector result."""
     path = out / 'noise_gate.json'
     if path.exists():
@@ -152,14 +250,17 @@ def noise_pregate(ald, manifest, root, scratch_root, bound, out):
         row = dict(host=h, case_id='n1_' + h['tic_id'], arm='N1')
         with tempfile.TemporaryDirectory(prefix='s5-null-', dir=scratch_root) as tmp:
             try:
-                job, _ = prepare_case(row, root, Path(tmp), sys.executable, Path(__file__).resolve().parents[1])
+                job, _ = prepare_case(row, root, Path(tmp), sys.executable, Path(__file__).resolve().parents[1], **_v93_kw(v93))
             except (ControlFailure, FileNotFoundError) as exc:
                 failures.append(dict(tic_id=h['tic_id'], error=f'{type(exc).__name__}: {exc}'))
                 continue
-            tu, xu = fidelity.production_arrays(ald, lk.read(str(root / h['source_fits'])))
-            tn, xn = fidelity.production_arrays(ald, lk.read(str(Path(tmp) / job['case']['source_fits'])))
-            rows.append(dict(fidelity.star_row(h['tic_id'], tu, xu, tn, xn), sector=h['sector']))
-    gate = fidelity.fidelity_gate(rows, [h['tic_id'] for h in manifest['cohorts']['M4']], m4=True)
+            tu, xu = fidelity.production_arrays(ald, lk.read(str(root / h['source_fits'])), **_v93_kw(v93))
+            tn, xn = fidelity.production_arrays(ald, lk.read(str(Path(tmp) / job['case']['source_fits'])), **_v93_kw(v93))
+            rows.append(dict(fidelity.star_row(h['tic_id'], tu, xu, tn, xn, **_v93_kw(v93)), sector=h['sector']))
+    if v93:
+        gate = fidelity.fidelity_gate(rows, [h['tic_id'] for h in manifest['cohorts']['M4']], m4=True, v93=True)
+    else:
+        gate = fidelity.fidelity_gate(rows, [h['tic_id'] for h in manifest['cohorts']['M4']], m4=True)
     payload = dict(gate=gate, rows=rows, evaluation_failures=failures)
     bound.save_item_record(path, payload)
     return payload
@@ -182,9 +283,9 @@ def run_attempt(ald, row, root, scratch_root, injection_python, repo, out, bound
         with tempfile.TemporaryDirectory(prefix='s5-case-', dir=scratch_root) as tmp:
             source_bytes = sum(Path(p).stat().st_size for p in runner.job_inputs(
                 dict(case=runner._case_from_host(row['host'], cid), root=str(root))) if Path(p).is_file())
-            if row['arm'] in ('M1', 'N1') and 3 * source_bytes > config.get('max_live_injection_bytes', 20_000_000_000):
+            if row['arm'] in ('M1', 'N1', 'N_inv') and 3 * source_bytes > config.get('max_live_injection_bytes', 20_000_000_000):
                 raise ControlFailure('SCRATCH_BUDGET_EXCEEDED_BEFORE_WRITE')
-            job, prep = prepare_case(row, root, Path(tmp), injection_python, repo)
+            job, prep = prepare_case(row, root, Path(tmp), injection_python, repo, config.get('serialized_m1'), **_v93_kw(v93_of(config)))
             prepared_ok = True
             live_bytes = sum(p.stat().st_size for p in Path(tmp).rglob('*') if p.is_file())
             if live_bytes > config.get('max_live_injection_bytes', 20_000_000_000):
@@ -340,11 +441,12 @@ def build_tables(ald, manifest, catalogs, draws, design, plan, items, gate):
     return tables
 
 
-def run(ald, *, manifest_path, draws_dir, root, scratch_root, out, config_path, prereg, preflight_path,
-        repo=None, on_case=None):
-    repo = Path(repo or Path(__file__).resolve().parents[1])
-    root, scratch_root, out = Path(root), Path(scratch_root), Path(out)
+def check_run_inputs(*, manifest_path, draws_dir, root, scratch_root, out, config_path, prereg, preflight_path, repo,
+                     serialized_m1_dir=None):
+    """Every preflight, input and scratch check of a run, before any record is written (shared with sharded_run)."""
     config = read(config_path)
+    if v93_of(config) and config.get('v93_single_sde_threshold') is None:   # P2-3: never the silent module default
+        raise ControlFailure('V93_SINGLE_SDE_THRESHOLD_REQUIRED')
     pre = read(preflight_path)
     if not pre['passed'] or pre['inventory']['sha256'] != ri.sha256_file(repo / 'aldebaran.py'):
         raise ControlFailure('FROZEN_PREFLIGHT_REQUIRED')
@@ -364,27 +466,64 @@ def run(ald, *, manifest_path, draws_dir, root, scratch_root, out, config_path, 
         if scratch_root.resolve().is_relative_to(protected) or protected.is_relative_to(scratch_root.resolve()):
             raise ControlFailure('SCRATCH_MUST_BE_SEPARATE')
     scratch_root.mkdir(parents=True, exist_ok=True)
+    if serialized_m1_dir is not None:
+        from . import serialized_m1 as sm1
+        config = dict(config, serialized_m1=sm1.bind(serialized_m1_dir, config, plan))
+        inputs = inputs + [str(Path(config['serialized_m1']['dir']) / sm1.BUNDLE_FILE)]
+    return config, manifest, catalogs, draws, design, inputs, plan
+
+
+def configure_detector(ald, config):
+    """Apply optional switch, multi-sector SDE threshold and trace configuration when present in config."""
+    ald.V93_GAIA_CACHE_PATH = config.get('v93_gaia_cache_path')
+    ald.V93_GAIA_CACHE_SHA256 = config.get('v93_gaia_cache_sha256')
+    if config.get('v93_single_sde_threshold') is not None:
+        ald.V93_SINGLE_SDE_THRESHOLD = float(config['v93_single_sde_threshold'])
+    if 'v93_multisector_sde_threshold' in config:
+        ald.V93_MULTISECTOR_SDE_THRESHOLD = config['v93_multisector_sde_threshold']
+    if 'rc2_switches' in config:
+        ald.RC2_SWITCHES = frozenset(config['rc2_switches'])
+        if hasattr(ald, 'rc2_switches'):
+            ald.rc2_switches()
+    if 'rc2_record_all_gates' in config:
+        ald.RC2_RECORD_ALL_GATES = bool(config['rc2_record_all_gates'])
+
+
+def run_rows(ald, rows, gate, root, scratch_root, repo, out, bound, config, prereg, items, ledger, on_case=None):
+    """The case loop of a run over rows, filling items and ledger in row order (shared with sharded_run)."""
+    configure_detector(ald, config)
+    for row in rows:
+        cid, arm = row['case_id'], row['arm']
+        if arm == 'M1' and row['draw']['truth'] is None:
+            ledger.append(dict(case_id=cid, arm=arm, status='DRAW_FAILED', attempts=[]))
+            continue
+        if arm in ('N1', 'N2') and gate['gate']['blocks_m4']:
+            ledger.append(dict(case_id=cid, arm=arm, status='NOT_RUN', reason='M4 noise-only pre-gate failed', attempts=[]))
+            continue
+        item, attempts = case_result(ald, row, root, scratch_root, config['injection_python'], repo,
+                                     out, bound, config, prereg)
+        items[cid] = item
+        ledger.append(dict(case_id=cid, arm=arm, status=item['record']['status'], attempts=attempts))
+        if on_case:
+            on_case(cid, len(ledger))
+
+
+def run(ald, *, manifest_path, draws_dir, root, scratch_root, out, config_path, prereg, preflight_path,
+        repo=None, on_case=None, serialized_m1_dir=None):
+    repo = Path(repo or Path(__file__).resolve().parents[1])
+    root, scratch_root, out = Path(root), Path(scratch_root), Path(out)
+    config, manifest, catalogs, draws, design, inputs, plan = check_run_inputs(
+        manifest_path=manifest_path, draws_dir=draws_dir, root=root, scratch_root=scratch_root, out=out,
+        config_path=config_path, prereg=prereg, preflight_path=preflight_path, repo=repo,
+        serialized_m1_dir=serialized_m1_dir)
     bound = ri.BoundRun.open_or_resume(out / 'run_identity.json', run_id=config['run_id'],
         runner='m_harness.cohort_run', code_files=runner.harness_code_files(repo), repo_dir=repo,
         config=dict(config, root=str(root.resolve()), scratch_root=str(scratch_root.resolve())),
         preregistration_path=prereg, input_paths=inputs + [str(preflight_path), str(config_path)], input_spec=plan)
     items, ledger = {}, []
     try:
-        gate = noise_pregate(ald, manifest, root, scratch_root, bound, out)
-        for row in plan:
-            cid, arm = row['case_id'], row['arm']
-            if arm == 'M1' and row['draw']['truth'] is None:
-                ledger.append(dict(case_id=cid, arm=arm, status='DRAW_FAILED', attempts=[]))
-                continue
-            if arm in ('N1', 'N2') and gate['gate']['blocks_m4']:
-                ledger.append(dict(case_id=cid, arm=arm, status='NOT_RUN', reason='M4 noise-only pre-gate failed', attempts=[]))
-                continue
-            item, attempts = case_result(ald, row, root, scratch_root, config['injection_python'], repo,
-                                         out, bound, config, prereg)
-            items[cid] = item
-            ledger.append(dict(case_id=cid, arm=arm, status=item['record']['status'], attempts=attempts))
-            if on_case:
-                on_case(cid, len(ledger))
+        gate = noise_pregate(ald, manifest, root, scratch_root, bound, out, **_v93_kw(v93_of(config)))
+        run_rows(ald, plan, gate, root, scratch_root, repo, out, bound, config, prereg, items, ledger, on_case)
         tables = build_tables(ald, manifest, catalogs, draws, design, plan, items, gate)
         bound.save_item_record(out / 'tables.json', dict(tables=tables, ledger=ledger, noise_gate=gate['gate']))
         bound.record_completion(extra=dict(n_planned=len(plan), n_final=len(ledger)))
@@ -402,13 +541,14 @@ def main():
     run_parser = commands.add_parser('run')
     for name in ('manifest', 'draws', 'root', 'scratch', 'out', 'config', 'prereg', 'preflight'):
         run_parser.add_argument('--' + name, required=True)
+    run_parser.add_argument('--serialized-m1-dir', help='read M1 cases from a verified m_harness.serialized_m1 bundle')
     args = parser.parse_args()
     if args.command == 'prepare-injection':
         prepare_injection(args.request)
     else:
         run(prodpath.load_production(), manifest_path=args.manifest, draws_dir=args.draws, root=args.root,
             scratch_root=args.scratch, out=args.out, config_path=args.config, prereg=args.prereg,
-            preflight_path=args.preflight)
+            preflight_path=args.preflight, serialized_m1_dir=args.serialized_m1_dir)
 
 
 if __name__ == '__main__':

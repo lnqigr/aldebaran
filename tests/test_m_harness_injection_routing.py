@@ -139,7 +139,7 @@ class SnrAndSolveTests(Shared):
             self.assertEqual(s["seed"], injection.slot_seed(design, 3, s["snr_bin_index"], 0))
             self.assertTrue(lo <= tr["snr_target"] < hi)
             self.assertLessEqual(abs(tr["snr_achieved"] / tr["snr_target"] - 1.0), 0.05)
-            self.assertTrue(180.0 <= tr["depth"] * 1e6 <= 30000.0)
+            self.assertTrue(180.0 <= tr["depth"] * 1e6 <= injection.DEPTH_DOMAIN_PPM[1])   # 35,000 ppm since v9.3 (AUD-11)
             self.assertAlmostEqual(tr["rp_earth"], tr["k"] * 1.0 * 109.076, places=9)
             self.assertLessEqual(tr["rp_earth"], 15.0)
             self.assertTrue(1.0 <= tr["period"] <= 13.0 and 0.0 <= tr["b"] < 0.8)
@@ -159,7 +159,7 @@ class SnrAndSolveTests(Shared):
         slot = injection.draw_m1_host(self.ald, self.host, self.hosts, small, 0)[0]
         self.assertEqual(slot["status"], "DRAW_FAILED")
         self.assertIn("RADIUS_OUTSIDE_DOMAIN", {t["try_outcome"] for a in slot["attempts"] for t in a["tries"]})
-        self.assertEqual((injection.DRAFT_DESIGN.rp_max_earth, injection.DRAFT_DESIGN.depth_domain_ppm), (15.0, (180.0, 30000.0)))
+        self.assertEqual((injection.DRAFT_DESIGN.rp_max_earth, injection.DRAFT_DESIGN.depth_domain_ppm), (15.0, (180.0, 35000.0)))
 
     def test_limb_darkening_interpolation(self):
         grid = dict(teff=[5000.0, 6000.0], logg=[4.0, 5.0], a=[[0.4, 0.5], [0.2, 0.3]], b=[[0.1, 0.1], [0.3, 0.3]])
