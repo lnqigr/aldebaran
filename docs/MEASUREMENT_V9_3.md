@@ -1,5 +1,7 @@
 # Aldebaran 0.9.3: release measurement
 
+> **Version.** This record measures the code published as the pre-release 0.9.3-rc1 (tag `v0.9.3-rc1`). Here, 0.9.3 means that code; the final 0.9.3 will get its own measurement on fresh hosts.
+>
 > **Status.** Release record for 0.9.3. Every decision-driving number was recomputed independently from the per-case records (0 discrepancies), and this document passed an independent review (two rounds; final verdict ACCEPT with no blocking finding). The review does not certify a false-alarm rate and does not lift the Sector 108 hold.
 >
 > **Number sources:**

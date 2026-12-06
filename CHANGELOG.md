@@ -2,7 +2,9 @@
 
 Public releases of Aldebaran. Each release states only what was measured for it; the measurement record for a release is in `docs/MEASUREMENT_V*.md`.
 
-## 0.9.3 (pre-release: measurement snapshot, gates did not pass)
+## 0.9.3-rc1 (pre-release: measurement snapshot, gates did not pass)
+
+Published on 2026-12-06 under the tag `v0.9.3`, renamed the same day to `v0.9.3-rc1` (same commit, `a95095aaee`) because the final 0.9.3 will be a finished Tier 1 with its own measurement on fresh hosts. Where the measurement record says 0.9.3, it means this code.
 
 Measured once on fresh hosts; the mandatory gates did not pass. See [docs/MEASUREMENT_V9_3.md](docs/MEASUREMENT_V9_3.md) and the README for the verdicts and numbers. No false-alarm rate is certified and Sector 108 stays on hold for this version.
 
@@ -25,7 +27,7 @@ The following legacy Tier 2–4 scripts are **not measured on blind cohorts (`m_
 * `antares.py` / `antares_packager.py` / `ctoi_packager.py` (uncalibrated live multi-author/MAST wrappers with legacy fallback defaults)
 * `validate_triceratops.py` / `loyo_validator.py` (external `TRILEGAL` CGI dependency, uncalibrated multi-sector aperture pooling, single-target LOYO defaults)
 
-They are preserved solely to reproduce historical runs (CLI execution requires explicit `--allow-uncalibrated-legacy` or `ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1`) and are scheduled for replacement by a single offline-routed `aldebaran_core/pleiades.py` module in 0.9.4.
+They are preserved solely to reproduce historical runs (CLI execution requires explicit `--allow-uncalibrated-legacy` or `ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1`) and are scheduled for replacement by a single offline-routed `aldebaran_core/pleiades.py` module in a later version.
 
 Former commands, opt-in only:
 

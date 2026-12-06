@@ -1,10 +1,10 @@
-# Aldebaran: TESS Transit-Candidate Search and Vetting Pipeline (0.9.3 pre-release)
+# Aldebaran: TESS Transit-Candidate Search and Vetting Pipeline (0.9.3-rc1, pre-release)
 
 **Aldebaran** is an automated, high-throughput digital signal processing (DSP) pipeline designed to search archival and newly released sectors of the NASA TESS Extended Mission (2-minute SPOC cadence) for low-SNR transit candidates and route them through follow-up checks.
 
 **Aldebaran's output is a preliminary transit candidate list that needs external secondary-eclipse or RV vetting.** In the 0.9.3 release measurement, 15 of 72 known false positives (20.8 %, one-sided 95 % upper bound 30.3 %) still ended as candidates. This false-positive statement is **preliminary**: the sample is almost entirely TFOPWG false positives, measured with an empty catalogue context, and it is not a population false-positive rate.
 
-**No false-alarm rate is certified for 0.9.3, and no grey-zone gain is claimed.** The release measurement did not pass its mandatory gates (see below). Every number in this README is a descriptive measurement, not a certified claim. 0.9.3 is published as a **pre-release**: a snapshot of the measured code and its measurement record, not a finished Tier 1. The confirmed Tier 1 is planned for 0.9.4. Version history, including the 0.9.2 measurement, is in [CHANGELOG.md](CHANGELOG.md).
+**No false-alarm rate is certified for 0.9.3, and no grey-zone gain is claimed.** The release measurement did not pass its mandatory gates (see below). Every number in this README is a descriptive measurement, not a certified claim. This code is published as the pre-release **0.9.3-rc1** (tag `v0.9.3-rc1`): a snapshot of the measured code and its measurement record, not a finished Tier 1. Where this README and the measurement record say 0.9.3, they mean this measured code. Development of the final 0.9.3 continues with a finished Tier 1 and a new preregistered measurement on fresh hosts; the 0.9.3-rc1 hosts will not be reused for it. Version history, including the 0.9.2 measurement, is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Scientific status and limits
 
@@ -28,7 +28,7 @@ UNESTABLISHED counts as FAIL. The three UNESTABLISHED verdicts come from 290 det
 Consequences, fixed before the run:
 - No certified false-alarm rate, no grey-zone superiority claim and no priority claim for peaks below SDE 7.5.
 - The purity grid and the Sector 108 expected-yield and review-hours line are withheld.
-- **Sector 108: PERMANENT ACTIVE HOLD for 0.9.3. No scan.**
+- **Sector 108: PERMANENT ACTIVE HOLD for 0.9.3-rc1. No scan.**
 - No retuning and no second confirmation on these data.
 
 The declared domain:
@@ -122,7 +122,7 @@ Known limitations of the Tier 1 vetting itself include small-sample odd/even sta
 
 ### Deprecated legacy modules
 
-Legacy Tier 2 to 4 scripts (`pleiades.py`, `antares.py`, `antares_packager.py`, `ctoi_packager.py`, `validate_triceratops.py`, `loyo_validator.py`, and the `vps_contract.py` library they use) were not measured and are deprecated in 0.9.3. The scripts run only with `--allow-uncalibrated-legacy` or `ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1`, for historical reproduction. Their details, former commands and environment notes are in [CHANGELOG.md](CHANGELOG.md). A single offline-routed `aldebaran_core/pleiades.py` is planned to replace them in 0.9.4.
+Legacy Tier 2 to 4 scripts (`pleiades.py`, `antares.py`, `antares_packager.py`, `ctoi_packager.py`, `validate_triceratops.py`, `loyo_validator.py`, and the `vps_contract.py` library they use) were not measured and are deprecated in 0.9.3. The scripts run only with `--allow-uncalibrated-legacy` or `ALDEBARAN_ALLOW_UNCALIBRATED_LEGACY=1`, for historical reproduction. Their details, former commands and environment notes are in [CHANGELOG.md](CHANGELOG.md). A single offline-routed `aldebaran_core/pleiades.py` is planned to replace them in a later version.
 
 Caveats that still apply when they are run (unchanged from the 0.9.2 README): VPS is an uncalibrated heuristic penalty score (0.1–99.9 points), not a calibrated probability; `TIER-2 HEURISTIC SCREEN PASS`, `TIER-3 VETTED CANDIDATE`, and historical `HIGH-CONFIDENCE` labels are heuristic screen tags, not independent validation. Pleiades `is_clean` requires unrounded clipped VPS < 5.0 joined by `AND` with `b < 0.82`, `sec_snr <= sec_snr_threshold`, `not is_sec_eb`, `not is_tess_eb`, `not is_gaia_nss`, `0.35 <= dur_ratio <= 1.38`, and `stitched_primary_snr >= 5.5`; Antares Stage 3A filters survivors with validated VPS <= 25.0 (default). The legacy `fp_risk_percent` field is a compatibility alias for VPS points (0–100), not a probability. `multi_sde` and `est_multi_sde_proxy` are heuristic proxies (`sde * sqrt(1 + 0.5 * n_archival_sectors)` on archival pass, or discovery `sde` otherwise), not a recomputed multi-sector BLS SDE. TRICERATOPS FPP/NFPP are conditional on their inputs and scenario model; passing a model threshold is not independent validation. LOYO timing outputs and candidate labels alone do not establish independent confirmation.
 
@@ -147,7 +147,7 @@ Aldebaran includes tests and benchmark scripts for several pipeline components. 
 
 ## Quickstart
 
-**Sector 108 is on PERMANENT ACTIVE HOLD for 0.9.3, and no survey scan is authorized with this version.** The commands below run the measured Cell A profile on a target queue you supply. The profile adds Sector 108 to the protected sectors; the command also lists it explicitly.
+**Sector 108 is on PERMANENT ACTIVE HOLD for 0.9.3-rc1, and no survey scan is authorized with this version.** The commands below run the measured Cell A profile on a target queue you supply. The profile adds Sector 108 to the protected sectors; the command also lists it explicitly.
 
 ### Install (Linux, Python 3.11.11)
 
